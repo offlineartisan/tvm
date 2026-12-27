@@ -1,0 +1,102 @@
+// SPDX-License-Identifier: Apache-2.0
+#![targets("x86_64-linux")]
+#![total]
+
+//! C ABI FFI bridge exporting paired `tvm_base` and `tvm_opt` kernels
+//! into `libtvm_rattle.so`.
+
+use tvm_base::{
+    fp16_cmp_lt_batch_base, fp16_eq_base, fp16_ge_base, fp16_gt_base, fp16_le_base, fp16_lt_base,
+    fp16_ne_base, fp16_ordered_keys_batch_base, fp16_radix_keys_batch_base, fp16_to_f32_bits_base,
+};
+use tvm_opt::{
+    fp16_cmp_lt_batch_opt, fp16_eq_opt, fp16_ge_opt, fp16_gt_opt, fp16_le_opt, fp16_lt_opt,
+    fp16_ne_opt, fp16_ordered_keys_batch_opt, fp16_radix_keys_batch_opt,
+};
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tvm_rattle_fp16_to_f32_bits_base(bits: u16) -> u32 {
+    fp16_to_f32_bits_base(bits)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tvm_rattle_fp16_cmp_mask_base(a: u16, b: u16) -> u8 {
+    let mut m: u8 = 0;
+    if fp16_eq_base(a, b) { m |= 1u8; }
+    if fp16_ne_base(a, b) { m |= 2u8; }
+    if fp16_lt_base(a, b) { m |= 4u8; }
+    if fp16_gt_base(a, b) { m |= 8u8; }
+    if fp16_le_base(a, b) { m |= 16u8; }
+    if fp16_ge_base(a, b) { m |= 32u8; }
+    m
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tvm_rattle_fp16_cmp_mask_opt(a: u16, b: u16) -> u8 {
+    let mut m: u8 = 0;
+    if fp16_eq_opt(a, b) { m |= 1u8; }
+    if fp16_ne_opt(a, b) { m |= 2u8; }
+    if fp16_lt_opt(a, b) { m |= 4u8; }
+    if fp16_gt_opt(a, b) { m |= 8u8; }
+    if fp16_le_opt(a, b) { m |= 16u8; }
+    if fp16_ge_opt(a, b) { m |= 32u8; }
+    m
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tvm_rattle_fp16_cmp_lt_batch_base(a: &[u16], b: &[u16], out: &mut [u8]) -> i32 {
+    if a.len() != b.len() || out.len() != a.len() {
+        return -1;
+    }
+    fp16_cmp_lt_batch_base(a, b, out);
+    0
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tvm_rattle_fp16_cmp_lt_batch_opt(a: &[u16], b: &[u16], out: &mut [u8]) -> i32 {
+    if a.len() != b.len() || out.len() != a.len() {
+        return -1;
+    }
+    fp16_cmp_lt_batch_opt(a, b, out);
+    0
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tvm_rattle_fp16_ordered_keys_base(src: &[u16], keys: &mut [i16]) -> i32 {
+    if keys.len() != src.len() {
+        return -1;
+    }
+    fp16_ordered_keys_batch_base(src, keys) as i32
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tvm_rattle_fp16_ordered_keys_opt(src: &[u16], keys: &mut [i16]) -> i32 {
+    if keys.len() != src.len() {
+        return -1;
+    }
+    fp16_ordered_keys_batch_opt(src, keys) as i32
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tvm_rattle_fp16_radix_keys_base(
+    src: &[u16],
+    keys: &mut [u16],
+    is_ascend: u8,
+) -> i32 {
+    if keys.len() != src.len() {
+        return -1;
+    }
+    fp16_radix_keys_batch_base(src, keys, is_ascend) as i32
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tvm_rattle_fp16_radix_keys_opt(
+    src: &[u16],
+    keys: &mut [u16],
+    is_ascend: u8,
+) -> i32 {
+    if keys.len() != src.len() {
+        return -1;
+    }
+    fp16_radix_keys_batch_opt(src, keys, is_ascend) as i32
+}

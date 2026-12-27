@@ -1,0 +1,263 @@
+// SPDX-License-Identifier: Apache-2.0
+#![targets("x86_64-linux")]
+#![total]
+
+//! Optimized Rattle kernels
+//! for TVM's `src/runtime/extra/contrib/sort/sort.cc` (`tvm::contrib::float16`):
+//! - Branchless IEEE-754 binary16 ordered-integer comparisons equivalent to `tvm_base`
+//!   (`f32::from_bits(__extendXfYf2__(bits))` comparisons) across all 2^32 `(u16, u16)` pairs.
+//! - 16-lane AVX2 `u16x16`/`i16x16` SIMD batch ordered-key, radix-key, and IEEE-754 `<` kernels
+//!   with vectorized NaN detection, checked against `tvm_base`.
+
+use core::simd::prelude::*;
+
+ghost { from native.List use get_or };
+ghost { from RattleIntegers.Integer use pos };
+
+/// Branchless binary16 -> signed 16-bit order-preserving integer key.
+/// Maps [-Inf .. -0.0] -> [-31744 .. 0], [+0.0 .. +Inf] -> [0 .. +31744], collapsing -0.0 and +0.0 to 0.
+#[inline(always)]
+pub fn fp16_to_ordered_key_opt(bits: u16) -> i16
+    ensures { result ≡ specs.fp16_ordered_key bits }
+{
+    let mag: i16 = (bits & 0x7FFFu16) as i16;
+    let mask: i16 = -((bits >> 15) as i16);
+    (mag ^ mask) - mask
+}
+
+/// Branchless binary16 -> unsigned 16-bit stable radix sort key (ascending or descending).
+#[inline(always)]
+pub fn fp16_to_radix_key_opt(bits: u16, asc: bool) -> u16
+    ensures { result ≡ specs.fp16_radix_key bits asc }
+{
+    let mag: u16 = bits & 0x7FFFu16;
+    let u: u16 = if (bits & 0x8000u16) != 0u16 {
+        0x8000u16 - mag
+    } else {
+        0x8000u16 + mag
+    };
+    if asc { u } else { 0xFFFFu16 - u }
+}
+
+/// Exact IEEE-754 binary16 `<` via branchless integer keys + NaN guard.
+/// Contract requires equality to `fp16_to_f32_base(a) < fp16_to_f32_base(b)` for all `(a, b) : (u16, u16)`.
+#[inline(always)]
+pub fn fp16_lt_opt(a: u16, b: u16) -> bool
+    ensures { result ≡ specs.fp16_lt_ieee a b }
+{
+    let a_ok = (a & 0x7FFFu16) <= 0x7C00u16;
+    let b_ok = (b & 0x7FFFu16) <= 0x7C00u16;
+    a_ok && b_ok && (fp16_to_ordered_key_opt(a) < fp16_to_ordered_key_opt(b))
+}
+
+#[inline(always)]
+pub fn fp16_gt_opt(a: u16, b: u16) -> bool
+    ensures { result ≡ specs.fp16_gt_ieee a b }
+{
+    fp16_lt_opt(b, a)
+}
+
+#[inline(always)]
+pub fn fp16_eq_opt(a: u16, b: u16) -> bool
+    ensures { result ≡ specs.fp16_eq_ieee a b }
+{
+    let a_ok = (a & 0x7FFFu16) <= 0x7C00u16;
+    let b_ok = (b & 0x7FFFu16) <= 0x7C00u16;
+    a_ok && b_ok && (fp16_to_ordered_key_opt(a) == fp16_to_ordered_key_opt(b))
+}
+
+#[inline(always)]
+pub fn fp16_ne_opt(a: u16, b: u16) -> bool
+    ensures { result ≡ specs.fp16_ne_ieee a b }
+{
+    !fp16_eq_opt(a, b)
+}
+
+#[inline(always)]
+pub fn fp16_le_opt(a: u16, b: u16) -> bool
+    ensures { result ≡ specs.fp16_le_ieee a b }
+{
+    let a_ok = (a & 0x7FFFu16) <= 0x7C00u16;
+    let b_ok = (b & 0x7FFFu16) <= 0x7C00u16;
+    a_ok && b_ok && (fp16_to_ordered_key_opt(a) <= fp16_to_ordered_key_opt(b))
+}
+
+#[inline(always)]
+pub fn fp16_ge_opt(a: u16, b: u16) -> bool
+    ensures { result ≡ specs.fp16_ge_ieee a b }
+{
+    fp16_le_opt(b, a)
+}
+
+// ============================================================================
+// Proved 16-lane AVX2 SIMD helpers (`u16x16` / `i16x16`)
+// ============================================================================
+
+#[inline(always)]
+fn fp16_ordered_key_vec16(v: u16x16) -> (i16x16, bool)
+    ensures keys {
+        (l : ℕ) → l < 16 → get_or result.0 l (pos 0) ≡ specs.fp16_ordered_key (get_or v l 0)
+    }
+    ensures has_nan {
+        result.1 ≡ specs.fp16_has_nan_upto v 16
+    }
+{
+    let v_mag: u16x16 = v & u16x16::splat(0x7FFFu16);
+    let v_neg = v.simd_ge(u16x16::splat(0x8000u16));
+    let v_nan = v_mag.simd_gt(u16x16::splat(0x7C00u16));
+    let v_mag_i: i16x16 = v_mag.cast::<i16>();
+    let v_neg_i: i16x16 = i16x16::splat(0i16) - v_mag_i;
+    let v_key: i16x16 = v_neg.select(v_neg_i, v_mag_i);
+    (v_key, v_nan.any())
+}
+
+#[inline(always)]
+fn fp16_radix_key_vec16(v: u16x16, asc: bool) -> (u16x16, bool)
+    ensures keys {
+        (l : ℕ) → l < 16 → get_or result.0 l 0 ≡ specs.fp16_radix_key (get_or v l 0) asc
+    }
+    ensures has_nan {
+        result.1 ≡ specs.fp16_has_nan_upto v 16
+    }
+{
+    let v_mag: u16x16 = v & u16x16::splat(0x7FFFu16);
+    let v_neg = v.simd_ge(u16x16::splat(0x8000u16));
+    let v_nan = v_mag.simd_gt(u16x16::splat(0x7C00u16));
+    let v_pos_u: u16x16 = u16x16::splat(0x8000u16) + v_mag;
+    let v_neg_u: u16x16 = u16x16::splat(0x8000u16) - v_mag;
+    let v_u: u16x16 = v_neg.select(v_neg_u, v_pos_u);
+    let v_rk: u16x16 = if asc { v_u } else { u16x16::splat(0xFFFFu16) - v_u };
+    (v_rk, v_nan.any())
+}
+
+#[inline(always)]
+fn fp16_cmp_lt_vec16(va: u16x16, vb: u16x16) -> u8x16
+    ensures {
+        (l : ℕ) → l < 16 →
+            get_or result l 0 ≡ specs.bool_to_u8 (specs.fp16_lt_ieee (get_or va l 0) (get_or vb l 0))
+    }
+{
+    let a_mag: u16x16 = va & u16x16::splat(0x7FFFu16);
+    let b_mag: u16x16 = vb & u16x16::splat(0x7FFFu16);
+    let a_ok = a_mag.simd_le(u16x16::splat(0x7C00u16));
+    let b_ok = b_mag.simd_le(u16x16::splat(0x7C00u16));
+    let a_neg = va.simd_ge(u16x16::splat(0x8000u16));
+    let b_neg = vb.simd_ge(u16x16::splat(0x8000u16));
+    let a_mag_i: i16x16 = a_mag.cast::<i16>();
+    let b_mag_i: i16x16 = b_mag.cast::<i16>();
+    let a_key: i16x16 = a_neg.select(i16x16::splat(0i16) - a_mag_i, a_mag_i);
+    let b_key: i16x16 = b_neg.select(i16x16::splat(0i16) - b_mag_i, b_mag_i);
+    let lt_m = a_ok & b_ok & a_key.simd_lt(b_key);
+    let res16: u16x16 = lt_m.select(u16x16::splat(1u16), u16x16::splat(0u16));
+    res16.cast::<u8>()
+}
+
+// ============================================================================
+// Batch SIMD + Scalar-Tail Kernels (bit-exact match to `tvm_base`)
+// ============================================================================
+
+/// 16-lane AVX2 batch IEEE-754 binary16 `<` comparator with scalar tail.
+/// Proved bit-exact against `fp16_cmp_lt_batch_base` (`f32::from_bits(__extendXfYf2__) < ...`).
+#[inline(never)]
+pub fn fp16_cmp_lt_batch_opt(a: &[u16], b: &[u16], out: &mut [u8])
+    requires { (length b.now ≡ length a.now) × (length out.old ≡ length a.now) }
+    ensures len { length out.new ≡ length a.now }
+    ensures elems {
+        (k : ℕ) → k < length a.now →
+            get_or out.new k 0 ≡ specs.bool_to_u8 (specs.fp16_lt_ieee (get_or a.now k 0) (get_or b.now k 0))
+    }
+{
+    let n = a.len();
+    let mut i: usize = 0;
+    'cmp_vec: while i + 16 <= n {
+        let va = u16x16::from_slice(&a[i..i + 16]);
+        let vb = u16x16::from_slice(&b[i..i + 16]);
+        let vr = fp16_cmp_lt_vec16(va, vb);
+        vr.copy_to_slice(&mut out[i..i + 16]);
+        i += 16;
+    }
+    'cmp_tail: while i < n {
+        out[i] = if fp16_lt_opt(a[i], b[i]) { 1u8 } else { 0u8 };
+        i += 1;
+    }
+}
+
+/// 16-lane AVX2 batch signed ordered-key encoder + NaN detector with scalar tail.
+#[inline(never)]
+pub fn fp16_ordered_keys_batch_opt(src: &[u16], keys: &mut [i16]) -> u8
+    requires { length keys.old ≡ length src.now }
+    ensures len { length keys.new ≡ length src.now }
+    ensures has_nan { result ≡ specs.bool_to_u8 (specs.fp16_has_nan_upto src.now (length src.now)) }
+    ensures elems {
+        (k : ℕ) → k < length src.now →
+            get_or keys.new k (pos 0) ≡ specs.fp16_ordered_key (get_or src.now k 0)
+    }
+{
+    let n = src.len();
+    let mut i: usize = 0;
+    let mut any_nan = false;
+    'ord_vec: while i + 16 <= n {
+        let v = u16x16::from_slice(&src[i..i + 16]);
+        let (vk, vnan) = fp16_ordered_key_vec16(v);
+        if vnan {
+            any_nan = true;
+        }
+        vk.copy_to_slice(&mut keys[i..i + 16]);
+        i += 16;
+    }
+    'ord_tail: while i < n {
+        let bits = src[i];
+        if (bits & 0x7FFFu16) > 0x7C00u16 {
+            any_nan = true;
+        }
+        keys[i] = fp16_to_ordered_key_opt(bits);
+        i += 1;
+    }
+    if any_nan { 1u8 } else { 0u8 }
+}
+
+/// 16-lane AVX2 batch unsigned stable radix-key encoder + NaN detector with scalar tail.
+#[inline(never)]
+pub fn fp16_radix_keys_batch_opt(src: &[u16], keys: &mut [u16], is_ascend: u8) -> u8
+    requires { length keys.old ≡ length src.now }
+    ensures len { length keys.new ≡ length src.now }
+    ensures has_nan { result ≡ specs.bool_to_u8 (specs.fp16_has_nan_upto src.now (length src.now)) }
+    ensures elems {
+        (k : ℕ) → k < length src.now →
+            get_or keys.new k 0 ≡ specs.fp16_radix_key (get_or src.now k 0) (not (eqb is_ascend 0))
+    }
+{
+    let n = src.len();
+    let asc = is_ascend != 0u8;
+    let mut i: usize = 0;
+    let mut any_nan = false;
+    'rad_vec: while i + 16 <= n {
+        let v = u16x16::from_slice(&src[i..i + 16]);
+        let (vk, vnan) = fp16_radix_key_vec16(v, asc);
+        if vnan {
+            any_nan = true;
+        }
+        vk.copy_to_slice(&mut keys[i..i + 16]);
+        i += 16;
+    }
+    'rad_tail: while i < n {
+        let bits = src[i];
+        if (bits & 0x7FFFu16) > 0x7C00u16 {
+            any_nan = true;
+        }
+        keys[i] = fp16_to_radix_key_opt(bits, asc);
+        i += 1;
+    }
+    if any_nan { 1u8 } else { 0u8 }
+}
+
+#[test]
+fn test_binary16_comparisons() {
+    assert_eq!(fp16_eq_opt(0x0000u16, 0x8000u16), true);
+    assert_eq!(fp16_lt_opt(0x8000u16, 0x0000u16), false);
+    assert_eq!(fp16_ne_opt(0x7E00u16, 0x7E00u16), true);
+    assert_eq!(fp16_le_opt(0xFC00u16, 0x7C00u16), true);
+    assert_eq!(fp16_ge_opt(0x7C00u16, 0x7C01u16), false);
+    assert_eq!(fp16_lt_opt(0x8001u16, 0x0001u16), true);
+    assert_eq!(fp16_gt_opt(0x0400u16, 0x03FFu16), true);
+}

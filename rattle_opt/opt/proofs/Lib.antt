@@ -1,0 +1,477 @@
+-- SPDX-License-Identifier: Apache-2.0
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+pub mod Fp16Order
+
+from Rattle.core.specs.Lemmas.Auto use auto, with_elements, with_lists, with_powers
+from Rattle.core.specs.Lemmas.Numbers.Integers.Signed use signed
+from Rattle.core.specs.Lemmas.Numbers.Simd use lanes, get_or-select_lanes, get_or-zip_with
+from RattleIntegers.Proofs.Integer use integers
+from Fp16Order use fp16_eq_int_equiv, fp16_le_int_equiv, fp16_lt_int_equiv, fp16_ne_int_equiv
+from native.Bits use bit_laws, bit_and-two-pow-sub-one
+from native.List use elements, length-set, lengths, get_elem?-eq-get_or, get_or, length
+from Rattle.tvm_opt.crate.needs use
+    fp16_cmp_lt_vec16-returns-goal,
+    fp16_ordered_key_vec16-returns-clause-keys-goal,
+    fp16_radix_key_vec16-returns-clause-keys-goal,
+    fp16_radix_key_vec16-returns-clause-has_nan-goal,
+    fp16_ordered_key_vec16-returns-clause-has_nan-goal,
+    fp16_radix_keys_batch_opt-rad_vec-preserved-goal,
+    fp16_ordered_keys_batch_opt-ord_vec-preserved-goal,
+    fp16_lt_opt-returns-goal,
+    fp16_eq_opt-returns-goal,
+    fp16_le_opt-returns-goal,
+    fp16_ordered_keys_batch_opt-ord_tail-preserved-goal,
+    fp16_radix_keys_batch_opt-rad_tail-preserved-goal,
+    fp16_cmp_lt_batch_opt-cmp_vec-preserved-goal
+from Prim.Native.Nat use bit_and, zero, suc, ℕ, ◌<◌, ◌+◌, ◌-◌, ◌≤◌
+from Rattle.tvm_base.specs use fp16_has_nan_upto, fp16_is_nan, fp16_ordered_key
+from Rattle.core.specs.Numbers.Simd use any, both, bools, u16, i16
+from Rattle.dsp_core.specs.Lemmas.SimdLanes use get_or-map-lt, simd_z_op, u_bin_lane, u_splat_lane
+from Rattle.dsp_core.specs.Lemmas.IntSimdLanes use u_cmp_lane, u_select_lane, z_splat_lane, z_cmp_lane, u16_narrow_u8_lane
+from RattleIntegers.Integer use pos, ltb_ℤ
+from native.Bool use leb, ltb
+from std.Bool use Bool, false, true, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use refl, ap, sym, ◌∙◌, ◌≡◌
+
+pub ruleset default_tactic =
+    (auto, with_elements, with_lists, with_powers, elements, lengths, length-set, bit_laws,
+     lanes, signed, integers)
+
+pub fp16_lt_opt-returns {𝓁} : fp16_lt_opt-returns-goal {𝓁}
+fp16_lt_opt-returns known =
+    let equivalent = fp16_lt_int_equiv known.args.a known.args.b known.ranges.a known.ranges.b in
+    grind (equivalent, default_tactic)
+
+pub fp16_eq_opt-returns {𝓁} : fp16_eq_opt-returns-goal {𝓁}
+fp16_eq_opt-returns known =
+    let equivalent = fp16_eq_int_equiv known.args.a known.args.b known.ranges.a known.ranges.b in
+    grind (equivalent, default_tactic)
+
+pub fp16_le_opt-returns {𝓁} : fp16_le_opt-returns-goal {𝓁}
+fp16_le_opt-returns known =
+    let equivalent = fp16_le_int_equiv known.args.a known.args.b known.ranges.a known.ranges.b in
+    grind (equivalent, default_tactic)
+
+
+pub fp16_ordered_keys_batch_opt-ord_tail-preserved {𝓁} : fp16_ordered_keys_batch_opt-ord_tail-preserved-goal {𝓁}
+fp16_ordered_keys_batch_opt-ord_tail-preserved known =
+    let i = known.ord_tail.i in
+    let b = known.element-src.value in
+    let hb = known.ranges-bits.bits in
+    let hlen_s : length known.args.src.now ≡ known.len-n.result = sym known.len-n.ensures.value in
+    let hi_lt : i < length known.args.src.now = omega only (known.ord_tail-test.is, hlen_s) in
+    let hb_at : get_or known.args.src.now i 0 ≡ b =
+        grind_qf only (known.element-src.is, get_elem?-eq-get_or known.args.src.now 0 hi_lt) in
+    let hmag = bit_and-two-pow-sub-one 15 b in
+    let hnan_step : known.if-bits-gt31744.any_nan ≡ fp16_has_nan_upto known.args.src.now (suc i) =
+        elim known.if-bits-gt31744.branch [
+          | inl w ↦ grind_qf only (w.any_nan-is, w.if-bits-gt31744.is, hmag, hb_at, known.ord_tail.invariant.2)
+          | inr w ↦ grind_qf only (w.any_nan-is, w.if-bits-gt31744.is, hmag, hb_at, known.ord_tail.invariant.2)
+        ] in
+    let hnext : suc i ≡ known.i.result = omega only known.i.is in
+    let hnan : known.if-bits-gt31744.any_nan ≡ fp16_has_nan_upto known.args.src.now known.i.result =
+        hnan_step ∙ ap (fp16_has_nan_upto known.args.src.now) hnext in
+    let hkey = known.fp16_to_ordered_key_opt-keys.ensures.value in
+    ( omega only (known.i.is, known.ord_tail-test.is, hlen_s)
+    , omega only (length-set known.ord_tail.keys i known.fp16_to_ordered_key_opt-keys.result, known.ord_tail.invariant.1)
+    , hnan
+    , λ k hk.
+        let c : (k < i) ⊎ (k ≡ i) = omega only (hk, known.i.is) in
+        elim c [
+          | inl k_lt ↦
+              let prev = known.ord_tail.invariant.3 k k_lt in
+              grind only (elements, prev, k_lt)
+          | inr k_eq ↦
+              grind only (elements, k_eq, hi_lt, known.ord_tail.invariant.1, hkey, hb_at)
+        ]
+    )
+
+pub fp16_radix_keys_batch_opt-rad_tail-preserved {𝓁} : fp16_radix_keys_batch_opt-rad_tail-preserved-goal {𝓁}
+fp16_radix_keys_batch_opt-rad_tail-preserved known =
+    let i = known.rad_tail.i in
+    let b = known.element-src.value in
+    let hb = known.ranges-bits.bits in
+    let hlen_s : length known.args.src.now ≡ known.len-n.result = sym known.len-n.ensures.value in
+    let hi_lt : i < length known.args.src.now = omega only (known.rad_tail-test.is, hlen_s) in
+    let hb_at : get_or known.args.src.now i 0 ≡ b =
+        grind_qf only (known.element-src.is, get_elem?-eq-get_or known.args.src.now 0 hi_lt) in
+    let hmag = bit_and-two-pow-sub-one 15 b in
+    let hnan_step : known.if-bits-gt31744.any_nan ≡ fp16_has_nan_upto known.args.src.now (suc i) =
+        elim known.if-bits-gt31744.branch [
+          | inl w ↦ grind_qf only (w.any_nan-is, w.if-bits-gt31744.is, hmag, hb_at, known.rad_tail.invariant.2)
+          | inr w ↦ grind_qf only (w.any_nan-is, w.if-bits-gt31744.is, hmag, hb_at, known.rad_tail.invariant.2)
+        ] in
+    let hnext : suc i ≡ known.i.result = omega only known.i.is in
+    let hnan : known.if-bits-gt31744.any_nan ≡ fp16_has_nan_upto known.args.src.now known.i.result =
+        hnan_step ∙ ap (fp16_has_nan_upto known.args.src.now) hnext in
+    let hkey = known.fp16_to_radix_key_opt-keys.ensures.value in
+    ( omega only (known.i.is, known.rad_tail-test.is, hlen_s)
+    , omega only (length-set known.rad_tail.keys i known.fp16_to_radix_key_opt-keys.result, known.rad_tail.invariant.1)
+    , hnan
+    , λ k hk.
+        let c : (k < i) ⊎ (k ≡ i) = omega only (hk, known.i.is) in
+        elim c [
+          | inl k_lt ↦
+              let prev = known.rad_tail.invariant.3 k k_lt in
+              grind only (elements, prev, k_lt)
+          | inr k_eq ↦
+              grind only (elements, k_eq, hi_lt, known.rad_tail.invariant.1, hkey, known.asc.is, hb_at)
+        ]
+    )
+
+pub fp16_cmp_lt_batch_opt-cmp_vec-preserved {𝓁} : fp16_cmp_lt_batch_opt-cmp_vec-preserved-goal {𝓁}
+fp16_cmp_lt_batch_opt-cmp_vec-preserved known =
+    let i = known.cmp_vec.i in
+    let bound : i + 16 ≤ length known.args.a.now =
+        omega only (known.cmp_vec-test.is, known.len-n.ensures.value) in
+    ( omega only (bound, known.i.is)
+    , known.borrow-index.length ∙ known.cmp_vec.invariant.1
+    , λ k hk.
+        let c : (k < i) ⊎ (i ≤ k) = omega in
+        elim c [
+          | inl earlier ↦
+              let prev = known.cmp_vec.invariant.2 k earlier in
+              grind only (prev, earlier, known.index-3.ensures.value, bound,
+                          known.cmp_vec.invariant.1, elements, lengths, with_lists)
+          | inr inside ↦
+              let l = k - i in
+              let hl : l < 16 = omega only (inside, hk, known.i.is) in
+              let at_lane = known.fp16_cmp_lt_vec16-vr.ensures.value l hl in
+              let offset : i + l ≡ k = omega only inside in
+              grind only (at_lane, offset, inside, hl, bound, known.requires,
+                          known.cmp_vec.invariant.1, known.index.ensures.value,
+                          known.index-2.ensures.value, known.index-3.ensures.value,
+                          known.from_slice-va.ensures.value, known.from_slice-vb.ensures.value,
+                          known.copy_to_slice.ensures.value, known.end-value,
+                          known.fp16_cmp_lt_vec16-vr.range-length, elements, lengths, with_lists)
+        ]
+    )
+
+nan_chunk : (xs v : List ℕ) (i n : ℕ)
+    → ((j : ℕ) → j < n → get_or v j 0 ≡ get_or xs (i + j) 0)
+    → fp16_has_nan_upto xs (i + n) ≡ (fp16_has_nan_upto xs i || fp16_has_nan_upto v n)
+nan_chunk xs v i zero _ =
+    let base : i + zero ≡ i = omega in
+    grind_qf only base
+nan_chunk xs v i (suc n) same =
+    let step : i + suc n ≡ suc (i + n) = omega in
+    let prev = nan_chunk xs v i n (λ j hj. same j omega) in
+    ap (fp16_has_nan_upto xs) step ∙ grind_qf only (prev, same n omega)
+
+pub fp16_ordered_keys_batch_opt-ord_vec-preserved {𝓁} : fp16_ordered_keys_batch_opt-ord_vec-preserved-goal {𝓁}
+fp16_ordered_keys_batch_opt-ord_vec-preserved known =
+    let i = known.ord_vec.i in
+    let bound : i + 16 ≤ length known.args.src.now =
+        omega only (known.ord_vec-test.is, known.len-n.ensures.value) in
+    let same : (j : ℕ) → j < 16 → get_or known.from_slice-v.result j 0 ≡ get_or known.args.src.now (i + j) 0 =
+        λ j hj. grind only (hj, bound, known.index.ensures.value, known.from_slice-v.ensures.value, elements, lengths, with_lists) in
+    let chunk = nan_chunk known.args.src.now known.from_slice-v.result i 16 same in
+    let step : known.if-vnan.any_nan ≡ fp16_has_nan_upto known.args.src.now (i + 16) =
+        elim known.if-vnan.branch [
+          | inl w ↦ grind_qf only (w.any_nan-is, w.if-vnan.is, chunk, known.fp16_ordered_key_vec16-vk.ensures.has_nan)
+          | inr w ↦ grind_qf only (w.any_nan-is, w.if-vnan.is, chunk, known.fp16_ordered_key_vec16-vk.ensures.has_nan, known.ord_vec.invariant.2)
+        ] in
+    ( omega only (bound, known.i.is)
+    , known.borrow-index.length ∙ known.ord_vec.invariant.1
+    , step ∙ ap (fp16_has_nan_upto known.args.src.now) (sym known.i.is)
+    , λ k hk.
+        let c : (k < i) ⊎ (i ≤ k) = omega in
+        elim c [
+          | inl earlier ↦
+              let prev = known.ord_vec.invariant.3 k earlier in
+              grind only (prev, earlier, known.index-2.ensures.value, bound,
+                          known.ord_vec.invariant.1, elements, lengths, with_lists)
+          | inr inside ↦
+              let l = k - i in
+              let hl : l < 16 = omega only (inside, hk, known.i.is) in
+              let at_lane = known.fp16_ordered_key_vec16-vk.ensures.keys l hl in
+              let offset : i + l ≡ k = omega only inside in
+              grind only (at_lane, offset, inside, hl, bound, known.requires,
+                          known.ord_vec.invariant.1, known.index.ensures.value,
+                          known.index-2.ensures.value,
+                          same l hl,
+                          known.copy_to_slice.ensures.value, known.end-value,
+                          known.fp16_ordered_key_vec16-vk.range-field-0-length, elements, lengths, with_lists)
+        ]
+    )
+
+pub fp16_radix_keys_batch_opt-rad_vec-preserved {𝓁} : fp16_radix_keys_batch_opt-rad_vec-preserved-goal {𝓁}
+fp16_radix_keys_batch_opt-rad_vec-preserved known =
+    let i = known.rad_vec.i in
+    let bound : i + 16 ≤ length known.args.src.now =
+        omega only (known.rad_vec-test.is, known.len-n.ensures.value) in
+    let same : (j : ℕ) → j < 16 → get_or known.from_slice-v.result j 0 ≡ get_or known.args.src.now (i + j) 0 =
+        λ j hj. grind only (hj, bound, known.index.ensures.value, known.from_slice-v.ensures.value, elements, lengths, with_lists) in
+    let chunk = nan_chunk known.args.src.now known.from_slice-v.result i 16 same in
+    let step : known.if-vnan.any_nan ≡ fp16_has_nan_upto known.args.src.now (i + 16) =
+        elim known.if-vnan.branch [
+          | inl w ↦ grind_qf only (w.any_nan-is, w.if-vnan.is, chunk, known.fp16_radix_key_vec16-vk.ensures.has_nan)
+          | inr w ↦ grind_qf only (w.any_nan-is, w.if-vnan.is, chunk, known.fp16_radix_key_vec16-vk.ensures.has_nan, known.rad_vec.invariant.2)
+        ] in
+    ( omega only (bound, known.i.is)
+    , known.borrow-index.length ∙ known.rad_vec.invariant.1
+    , step ∙ ap (fp16_has_nan_upto known.args.src.now) (sym known.i.is)
+    , λ k hk.
+        let c : (k < i) ⊎ (i ≤ k) = omega in
+        elim c [
+          | inl earlier ↦
+              let prev = known.rad_vec.invariant.3 k earlier in
+              grind only (prev, earlier, known.index-2.ensures.value, bound,
+                          known.rad_vec.invariant.1, elements, lengths, with_lists)
+          | inr inside ↦
+              let l = k - i in
+              let hl : l < 16 = omega only (inside, hk, known.i.is) in
+              let at_lane = known.fp16_radix_key_vec16-vk.ensures.keys l hl in
+              let offset : i + l ≡ k = omega only inside in
+              grind only (at_lane, offset, inside, hl, bound, known.requires,
+                          known.rad_vec.invariant.1, known.index.ensures.value,
+                          known.index-2.ensures.value,
+                          same l hl, known.asc.is,
+                          known.copy_to_slice.ensures.value, known.end-value,
+                          known.fp16_radix_key_vec16-vk.range-field-0-length, elements, lengths, with_lists)
+        ]
+    )
+
+mask_scan : (mask : List Bool) (xs : List ℕ) (i : ℕ)
+    → ((l : ℕ) → l < length mask → get_or mask l false ≡ fp16_is_nan (get_or xs (i + l) 0))
+    → (fp16_has_nan_upto xs i || any mask) ≡ fp16_has_nan_upto xs (i + length mask)
+mask_scan [] xs i _ =
+    let base : i + 0 ≡ i = omega in
+    grind_qf only base
+mask_scan (b ∷ bs) xs i match_lane =
+    let first = match_lane 0 omega in
+    let rest = mask_scan bs xs (suc i) (λ l hl.
+        let index : i + suc l ≡ suc i + l = omega in
+        match_lane (suc l) omega ∙ ap (λ j. fp16_is_nan (get_or xs j 0)) index) in
+    let end_eq : suc i + length bs ≡ i + length (b ∷ bs) = omega in
+    let shift : i + 0 ≡ i = omega in
+    grind_qf only (first, rest, end_eq, shift)
+
+pub fp16_ordered_key_vec16-returns-clause-has_nan {𝓁} : fp16_ordered_key_vec16-returns-clause-has_nan-goal {𝓁}
+fp16_ordered_key_vec16-returns-clause-has_nan known =
+    let mask = bools known.simd_gt-v_nan.result in
+    let size : length mask ≡ 16 =
+        grind only (known.simd_gt-v_nan.ensures.value, known.splat-3.range-length,
+                    known.bitand-v_mag.range-length, lengths) in
+    let scan = mask_scan mask known.args.v 0 (λ l hl.
+        let bound : l < 16 = omega only (hl, size) in
+        let mag = u_bin_lane bit_and known.args.v known.splat.result known.bitand-v_mag.result l
+            known.bitand-v_mag.ensures.value (omega only (bound, known.ranges.v-length))
+            (omega only (bound, known.splat.range-length)) in
+        let limit = u_splat_lane 16 31744 l known.splat-3.result known.splat-3.ensures.value bound in
+        let bits = u_splat_lane 16 32767 l known.splat.result known.splat.ensures.value bound in
+        let cmp = u_cmp_lane ltb known.splat-3.result known.bitand-v_mag.result known.simd_gt-v_nan.result l
+            known.simd_gt-v_nan.ensures.value (omega only (bound, known.splat-3.range-length))
+            (omega only (bound, known.bitand-v_mag.range-length)) in
+        let index : 0 + l ≡ l = omega in
+        grind_qf only (index, cmp, mag, limit, bits, bit_and-two-pow-sub-one 15 (get_or known.args.v l 0))) in
+    grind_qf only (known.any.ensures.value, size, scan)
+
+pub fp16_radix_key_vec16-returns-clause-has_nan {𝓁} : fp16_radix_key_vec16-returns-clause-has_nan-goal {𝓁}
+fp16_radix_key_vec16-returns-clause-has_nan known =
+    let mask = bools known.simd_gt-v_nan.result in
+    let size : length mask ≡ 16 =
+        grind only (known.simd_gt-v_nan.ensures.value, known.splat-3.range-length,
+                    known.bitand-v_mag.range-length, lengths) in
+    let scan = mask_scan mask known.args.v 0 (λ l hl.
+        let bound : l < 16 = omega only (hl, size) in
+        let mag = u_bin_lane bit_and known.args.v known.splat.result known.bitand-v_mag.result l
+            known.bitand-v_mag.ensures.value (omega only (bound, known.ranges.v-length))
+            (omega only (bound, known.splat.range-length)) in
+        let limit = u_splat_lane 16 31744 l known.splat-3.result known.splat-3.ensures.value bound in
+        let bits = u_splat_lane 16 32767 l known.splat.result known.splat.ensures.value bound in
+        let cmp = u_cmp_lane ltb known.splat-3.result known.bitand-v_mag.result known.simd_gt-v_nan.result l
+            known.simd_gt-v_nan.ensures.value (omega only (bound, known.splat-3.range-length))
+            (omega only (bound, known.bitand-v_mag.range-length)) in
+        let index : 0 + l ≡ l = omega in
+        grind_qf only (index, cmp, mag, limit, bits, bit_and-two-pow-sub-one 15 (get_or known.args.v l 0))) in
+    grind_qf only (known.any.ensures.value, size, scan)
+
+pub fp16_radix_key_vec16-returns-clause-keys {𝓁} : fp16_radix_key_vec16-returns-clause-keys-goal {𝓁}
+fp16_radix_key_vec16-returns-clause-keys known l hl =
+    let input = known.args.v in
+    let mag = known.bitand-v_mag.result in
+    let sign = known.simd_ge-v_neg.result in
+    let pos_u = known.add-v_pos_u.result in
+    let neg_u = known.sub-v_neg_u.result in
+    let key = known.select-v_u.result in
+    let iv : l < length input = omega only (hl, known.ranges.v-length) in
+    let im : l < length mag = omega only (hl, known.bitand-v_mag.range-length) in
+    let isign : l < length (bools sign) =
+        grind only (hl, known.simd_ge-v_neg.ensures.value, known.splat-2.range-length,
+                    known.ranges.v-length, lengths) in
+    let mask = u_splat_lane 16 32767 l known.splat.result known.splat.ensures.value hl in
+    let high = u_splat_lane 16 32768 l known.splat-2.result known.splat-2.ensures.value hl in
+    let center1 = u_splat_lane 16 32768 l known.splat-4.result known.splat-4.ensures.value hl in
+    let center2 = u_splat_lane 16 32768 l known.splat-5.result known.splat-5.ensures.value hl in
+    let abs_lane = u_bin_lane bit_and input known.splat.result mag l known.bitand-v_mag.ensures.value
+        iv (omega only (hl, known.splat.range-length)) in
+    let negative = u_cmp_lane leb known.splat-2.result input sign l known.simd_ge-v_neg.ensures.value
+        (omega only (hl, known.splat-2.range-length)) iv in
+    let plus = u_bin_lane u16.add known.splat-4.result mag pos_u l known.add-v_pos_u.ensures.value
+        (omega only (hl, known.splat-4.range-length)) im in
+    let minus = u_bin_lane u16.sub known.splat-5.result mag neg_u l known.sub-v_neg_u.ensures.value
+        (omega only (hl, known.splat-5.range-length)) im in
+    let key_lane = u_select_lane sign neg_u pos_u key l known.select-v_u.ensures.value isign
+        (omega only (hl, known.sub-v_neg_u.range-length)) (omega only (hl, known.add-v_pos_u.range-length)) in
+    let trunc = bit_and-two-pow-sub-one 15 (get_or input l 0) in
+    elim known.if-asc.branch [
+      | inl w ↦ grind only (w.if-asc.is, w.v_rk-is, key_lane, trunc, mask, high, center1, center2,
+                            abs_lane, negative, plus, minus, integers)
+      | inr w ↦
+          let ones = u_splat_lane 16 65535 l w.splat-else-asc.result w.splat-else-asc.ensures.value hl in
+          let rev = u_bin_lane u16.sub w.splat-else-asc.result key w.sub-v_rk.result l w.sub-v_rk.ensures.value
+              (omega only (hl, w.splat-else-asc.range-length)) (omega only (hl, known.select-v_u.range-length)) in
+          grind only (w.if-asc.is, w.v_rk-is, key_lane, trunc, mask, high, center1, center2,
+                      abs_lane, negative, plus, minus, ones, rev, integers)
+    ]
+
+pub fp16_ordered_key_vec16-returns-clause-keys {𝓁} : fp16_ordered_key_vec16-returns-clause-keys-goal {𝓁}
+fp16_ordered_key_vec16-returns-clause-keys known l hl =
+    let input = known.args.v in
+    let mag = known.bitand-v_mag.result in
+    let sign = known.simd_ge-v_neg.result in
+    let iv : l < length input = omega only (hl, known.ranges.v-length) in
+    let im : l < length mag = omega only (hl, known.bitand-v_mag.range-length) in
+    let isign : l < length (bools sign) =
+        grind only (hl, known.simd_ge-v_neg.ensures.value, known.splat-2.range-length,
+                    known.ranges.v-length, lengths) in
+    let mask = u_splat_lane 16 32767 l known.splat.result known.splat.ensures.value hl in
+    let high = u_splat_lane 16 32768 l known.splat-2.result known.splat-2.ensures.value hl in
+    let abs_lane = u_bin_lane bit_and input known.splat.result mag l known.bitand-v_mag.ensures.value
+        iv (omega only (hl, known.splat.range-length)) in
+    let negative = u_cmp_lane leb known.splat-2.result input sign l known.simd_ge-v_neg.ensures.value
+        (omega only (hl, known.splat-2.range-length)) iv in
+    let cast = known.cast-v_mag_i.result in
+    let neg = known.sub-v_neg_i.result in
+    let zero_lane = z_splat_lane 16 (pos 0) l known.splat-4.result known.splat-4.ensures.value hl in
+    let cast_lane : get_or cast l (pos 0) ≡ i16.from_number (u16.to_number (get_or mag l 0)) =
+        ap (λ xs. get_or xs l (pos 0)) known.cast-v_mag_i.ensures.value
+        ∙ get_or-map-lt (λ x. i16.from_number (u16.to_number x)) mag l 0 (pos 0) im in
+    let ic : l < length cast = omega only (hl, known.cast-v_mag_i.range-length) in
+    let ineg : l < length neg = omega only (hl, known.sub-v_neg_i.range-length) in
+    let minus = simd_z_op i16.sub known.splat-4.result cast neg l known.sub-v_neg_i.ensures.value
+        (omega only (hl, known.splat-4.range-length)) ic in
+    let select = ap (λ xs. get_or xs l (pos 0)) known.select-v_key.ensures.value
+        ∙ get_or-select_lanes (bools sign) neg cast l (pos 0) isign ineg ic in
+    let trunc = bit_and-two-pow-sub-one 15 (get_or input l 0) in
+    grind only (select, minus, zero_lane, cast_lane, trunc, mask, high, abs_lane, negative, integers, signed)
+
+pub fp16_cmp_lt_vec16-returns {𝓁} : fp16_cmp_lt_vec16-returns-goal {𝓁}
+fp16_cmp_lt_vec16-returns known l hl =
+    let key_a : get_or known.select-a_key.result l (pos 0) ≡ fp16_ordered_key (get_or known.args.va l 0) =
+        let input = known.args.va in
+        let mag = known.bitand-a_mag.result in
+        let sign = known.simd_ge-a_neg.result in
+        let iv : l < length input = omega only (hl, known.ranges.va-length) in
+        let im : l < length mag = omega only (hl, known.bitand-a_mag.range-length) in
+        let isign : l < length (bools sign) =
+            grind only (hl, known.simd_ge-a_neg.ensures.value, known.splat-5.range-length,
+                        known.ranges.va-length, lengths) in
+        let mask = u_splat_lane 16 32767 l known.splat.result known.splat.ensures.value hl in
+        let high = u_splat_lane 16 32768 l known.splat-5.result known.splat-5.ensures.value hl in
+        let abs_lane = u_bin_lane bit_and input known.splat.result mag l known.bitand-a_mag.ensures.value
+            iv (omega only (hl, known.splat.range-length)) in
+        let negative = u_cmp_lane leb known.splat-5.result input sign l known.simd_ge-a_neg.ensures.value
+            (omega only (hl, known.splat-5.range-length)) iv in
+        let cast = known.cast-a_mag_i.result in
+        let neg = known.sub.result in
+        let zero_lane = z_splat_lane 16 (pos 0) l known.splat-7.result known.splat-7.ensures.value hl in
+        let cast_lane : get_or cast l (pos 0) ≡ i16.from_number (u16.to_number (get_or mag l 0)) =
+            ap (λ xs. get_or xs l (pos 0)) known.cast-a_mag_i.ensures.value
+            ∙ get_or-map-lt (λ x. i16.from_number (u16.to_number x)) mag l 0 (pos 0) im in
+        let ic : l < length cast = omega only (hl, known.cast-a_mag_i.range-length) in
+        let ineg : l < length neg = omega only (hl, known.sub.range-length) in
+        let minus = simd_z_op i16.sub known.splat-7.result cast neg l known.sub.ensures.value
+            (omega only (hl, known.splat-7.range-length)) ic in
+        let select = ap (λ xs. get_or xs l (pos 0)) known.select-a_key.ensures.value
+            ∙ get_or-select_lanes (bools sign) neg cast l (pos 0) isign ineg ic in
+        let trunc = bit_and-two-pow-sub-one 15 (get_or input l 0) in
+        grind only (select, minus, zero_lane, cast_lane, trunc, mask, high, abs_lane, negative, integers, signed)
+    in
+    let ok_a = bools known.simd_le-a_ok.result in
+    let size_a : length ok_a ≡ 16 = grind only (known.simd_le-a_ok.ensures.value,
+        known.bitand-a_mag.range-length, known.splat-3.range-length, lengths) in
+    let valid_a : get_or ok_a l false ≡ leb (bit_and (get_or known.args.va l 0) 32767) 31744 =
+        let mask = u_splat_lane 16 32767 l known.splat.result known.splat.ensures.value hl in
+        let limit = u_splat_lane 16 31744 l known.splat-3.result known.splat-3.ensures.value hl in
+        let mag = u_bin_lane bit_and known.args.va known.splat.result known.bitand-a_mag.result l
+            known.bitand-a_mag.ensures.value (omega only (hl, known.ranges.va-length))
+            (omega only (hl, known.splat.range-length)) in
+        let cmp = u_cmp_lane leb known.bitand-a_mag.result known.splat-3.result known.simd_le-a_ok.result l
+            known.simd_le-a_ok.ensures.value (omega only (hl, known.bitand-a_mag.range-length))
+            (omega only (hl, known.splat-3.range-length)) in
+        grind_qf only (mask, limit, mag, cmp) in
+    let key_b : get_or known.select-b_key.result l (pos 0) ≡ fp16_ordered_key (get_or known.args.vb l 0) =
+        let input = known.args.vb in
+        let mag = known.bitand-b_mag.result in
+        let sign = known.simd_ge-b_neg.result in
+        let iv : l < length input = omega only (hl, known.ranges.vb-length) in
+        let im : l < length mag = omega only (hl, known.bitand-b_mag.range-length) in
+        let isign : l < length (bools sign) =
+            grind only (hl, known.simd_ge-b_neg.ensures.value, known.splat-6.range-length,
+                        known.ranges.vb-length, lengths) in
+        let mask = u_splat_lane 16 32767 l known.splat-2.result known.splat-2.ensures.value hl in
+        let high = u_splat_lane 16 32768 l known.splat-6.result known.splat-6.ensures.value hl in
+        let abs_lane = u_bin_lane bit_and input known.splat-2.result mag l known.bitand-b_mag.ensures.value
+            iv (omega only (hl, known.splat-2.range-length)) in
+        let negative = u_cmp_lane leb known.splat-6.result input sign l known.simd_ge-b_neg.ensures.value
+            (omega only (hl, known.splat-6.range-length)) iv in
+        let cast = known.cast-b_mag_i.result in
+        let neg = known.sub-2.result in
+        let zero_lane = z_splat_lane 16 (pos 0) l known.splat-8.result known.splat-8.ensures.value hl in
+        let cast_lane : get_or cast l (pos 0) ≡ i16.from_number (u16.to_number (get_or mag l 0)) =
+            ap (λ xs. get_or xs l (pos 0)) known.cast-b_mag_i.ensures.value
+            ∙ get_or-map-lt (λ x. i16.from_number (u16.to_number x)) mag l 0 (pos 0) im in
+        let ic : l < length cast = omega only (hl, known.cast-b_mag_i.range-length) in
+        let ineg : l < length neg = omega only (hl, known.sub-2.range-length) in
+        let minus = simd_z_op i16.sub known.splat-8.result cast neg l known.sub-2.ensures.value
+            (omega only (hl, known.splat-8.range-length)) ic in
+        let select = ap (λ xs. get_or xs l (pos 0)) known.select-b_key.ensures.value
+            ∙ get_or-select_lanes (bools sign) neg cast l (pos 0) isign ineg ic in
+        let trunc = bit_and-two-pow-sub-one 15 (get_or input l 0) in
+        grind only (select, minus, zero_lane, cast_lane, trunc, mask, high, abs_lane, negative, integers, signed)
+    in
+    let ok_b = bools known.simd_le-b_ok.result in
+    let size_b : length ok_b ≡ 16 = grind only (known.simd_le-b_ok.ensures.value,
+        known.bitand-b_mag.range-length, known.splat-4.range-length, lengths) in
+    let valid_b : get_or ok_b l false ≡ leb (bit_and (get_or known.args.vb l 0) 32767) 31744 =
+        let mask = u_splat_lane 16 32767 l known.splat-2.result known.splat-2.ensures.value hl in
+        let limit = u_splat_lane 16 31744 l known.splat-4.result known.splat-4.ensures.value hl in
+        let mag = u_bin_lane bit_and known.args.vb known.splat-2.result known.bitand-b_mag.result l
+            known.bitand-b_mag.ensures.value (omega only (hl, known.ranges.vb-length))
+            (omega only (hl, known.splat-2.range-length)) in
+        let cmp = u_cmp_lane leb known.bitand-b_mag.result known.splat-4.result known.simd_le-b_ok.result l
+            known.simd_le-b_ok.ensures.value (omega only (hl, known.bitand-b_mag.range-length))
+            (omega only (hl, known.splat-4.range-length)) in
+        grind_qf only (mask, limit, mag, cmp) in
+
+    let lt = z_cmp_lane ltb_ℤ known.select-a_key.result known.select-b_key.result known.simd_lt.result l
+        known.simd_lt.ensures.value (omega only (hl, known.select-a_key.range-length))
+        (omega only (hl, known.select-b_key.range-length)) in
+    let valid = bools known.bitand.result in
+    let less = bools known.simd_lt.result in
+    let vlen : length valid ≡ 16 = grind only (known.bitand.ensures.value, size_a, size_b, lengths) in
+    let llen : length less ≡ 16 = grind only (known.simd_lt.ensures.value, known.select-a_key.range-length,
+        known.select-b_key.range-length, lengths) in
+    let combined = ap (λ xs. get_or xs l false) known.bitand.ensures.value
+        ∙ get_or-zip_with both ok_a ok_b l false false false (omega only (hl, size_a)) (omega only (hl, size_b)) in
+    let test = ap (λ xs. get_or xs l false) known.bitand-lt_m.ensures.value
+        ∙ get_or-zip_with both valid less l false false false (omega only (hl, vlen)) (omega only (hl, llen)) in
+    let ml : l < length (bools known.bitand-lt_m.result) =
+        grind only (known.bitand-lt_m.ensures.value, vlen, llen, hl, lengths) in
+    let one = u_splat_lane 16 1 l known.splat-9.result known.splat-9.ensures.value hl in
+    let zero_lane = u_splat_lane 16 0 l known.splat-10.result known.splat-10.ensures.value hl in
+    let out = u_select_lane known.bitand-lt_m.result known.splat-9.result known.splat-10.result
+        known.select-res16.result l known.select-res16.ensures.value ml
+        (omega only (hl, known.splat-9.range-length)) (omega only (hl, known.splat-10.range-length)) in
+    let narrow = u16_narrow_u8_lane known.select-res16.result known.cast.result l known.cast.ensures.value
+        (omega only (hl, known.select-res16.range-length)) (grind_qf only (out, one, zero_lane)) in
+    let equiv = fp16_lt_int_equiv _ _ (known.ranges.va-lanes l hl) (known.ranges.vb-lanes l hl) in
+    grind only (narrow, out, one, zero_lane, combined, test, lt, key_a, key_b, valid_a, valid_b,
+                equiv, bit_and-two-pow-sub-one 15 (get_or known.args.va l 0),
+                bit_and-two-pow-sub-one 15 (get_or known.args.vb l 0))

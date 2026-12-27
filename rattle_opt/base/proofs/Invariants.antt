@@ -1,0 +1,47 @@
+-- SPDX-License-Identifier: Apache-2.0
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.tvm_base.crate.given use
+    fp16_cmp_lt_batch_base-given, fp16_ordered_keys_batch_base-given,
+    fp16_radix_keys_batch_base-given
+from Rattle.tvm_base.specs use
+    bool_to_u8, fp16_has_nan_upto, fp16_lt_ieee, fp16_ordered_key, fp16_radix_key
+from RattleIntegers.Integer use pos
+from native.Bool use eqb
+from native.List use get_or, length
+from std.Bool use not
+from std.Path use ◌≡◌
+
+abbrev pub fp16_cmp_lt_batch_base {𝓁} : fp16_cmp_lt_batch_base-given {𝓁, _}
+fp16_cmp_lt_batch_base = record {
+  cmp_base = λ now.
+      (now.i ≤ length now.a.now)
+      × (length now.out.old ≡ length now.a.now)
+      × ((k : ℕ) → k < now.i →
+          get_or now.out.old k 0 ≡ bool_to_u8 (fp16_lt_ieee (get_or now.a.now k 0) (get_or now.b.now k 0)));
+  cmp_base-measure = λ now. length now.a - now.i;
+}
+
+abbrev pub fp16_ordered_keys_batch_base {𝓁} : fp16_ordered_keys_batch_base-given {𝓁, _}
+fp16_ordered_keys_batch_base = record {
+  ord_base = λ now.
+      (now.i ≤ length now.src.now)
+      × (length now.keys.old ≡ length now.src.now)
+      × (now.any_nan ≡ fp16_has_nan_upto now.src.now now.i)
+      × ((k : ℕ) → k < now.i →
+          get_or now.keys.old k (pos 0) ≡ fp16_ordered_key (get_or now.src.now k 0));
+  ord_base-measure = λ now. length now.src - now.i;
+}
+
+abbrev pub fp16_radix_keys_batch_base {𝓁} : fp16_radix_keys_batch_base-given {𝓁, _}
+fp16_radix_keys_batch_base = record {
+  rad_base = λ now.
+      (now.i ≤ length now.src.now)
+      × (length now.keys.old ≡ length now.src.now)
+      × (now.any_nan ≡ fp16_has_nan_upto now.src.now now.i)
+      × ((k : ℕ) → k < now.i →
+          get_or now.keys.old k 0 ≡ fp16_radix_key (get_or now.src.now k 0) (not (eqb now.is_ascend 0)));
+  rad_base-measure = λ now. length now.src - now.i;
+}

@@ -1,0 +1,177 @@
+// SPDX-License-Identifier: Apache-2.0
+#![targets("x86_64-linux")]
+#![total]
+
+//! Formally proved (`#![total]`, `proved = True`, 0 axioms, 0 `unsafe`) baseline Rattle kernels
+//! modeling TVM's `src/runtime/extra/contrib/sort/sort.cc` (`tvm::contrib::float16`) and
+//! `builtin_fp16.h` (`__extendXfYf2__<uint16_t, uint16_t, 10, float, uint32_t, 23>`).
+
+ghost { from native.List use get_or };
+ghost { from RattleIntegers.Integer use pos };
+
+/// Exact Rattle model of `builtin_fp16.h::__extendXfYf2__<uint16_t, uint16_t, 10, float, uint32_t, 23>`.
+#[inline(always)]
+pub fn fp16_to_f32_bits_base(bits: u16) -> u32
+    ensures { result ≡ specs.fp16_to_f32_bits bits }
+{
+    let a_abs: u16 = bits & 0x7FFFu16;
+    let sign32: u32 = ((bits & 0x8000u16) as u32) << 16;
+    if a_abs >= 0x0400u16 && a_abs < 0x7C00u16 {
+        let abs_res: u32 = ((a_abs as u32) << 13) + (112u32 << 23);
+        abs_res | sign32
+    } else if a_abs >= 0x7C00u16 {
+        let abs_res: u32 = (255u32 << 23) | (((a_abs & 0x03FFu16) as u32) << 13);
+        abs_res | sign32
+    } else if a_abs > 0u16 {
+        let scale: u32 = (a_abs as u32).leading_zeros() - 21u32;
+        let shifted: u32 = (a_abs as u32) << (13u32 + scale);
+        let mant: u32 = shifted ^ 0x0080_0000u32;
+        let exp: u32 = 113u32 - scale;
+        let abs_res: u32 = mant | (exp << 23);
+        abs_res | sign32
+    } else {
+        sign32
+    }
+}
+
+/// Decodes IEEE-754 binary16 bits to `f32`, matching `tvm::contrib::float16::to_float()`.
+#[inline(always)]
+pub fn fp16_to_f32_base(bits: u16) -> f32
+    ensures { result ≡ specs.fp16_to_f32 bits }
+{
+    f32::from_bits(fp16_to_f32_bits_base(bits))
+}
+
+#[inline(always)]
+pub fn fp16_eq_base(a: u16, b: u16) -> bool
+    ensures { result ≡ specs.fp16_eq_ieee a b }
+{
+    fp16_to_f32_base(a) == fp16_to_f32_base(b)
+}
+
+#[inline(always)]
+pub fn fp16_ne_base(a: u16, b: u16) -> bool
+    ensures { result ≡ specs.fp16_ne_ieee a b }
+{
+    fp16_to_f32_base(a) != fp16_to_f32_base(b)
+}
+
+#[inline(always)]
+pub fn fp16_lt_base(a: u16, b: u16) -> bool
+    ensures { result ≡ specs.fp16_lt_ieee a b }
+{
+    fp16_to_f32_base(a) < fp16_to_f32_base(b)
+}
+
+#[inline(always)]
+pub fn fp16_gt_base(a: u16, b: u16) -> bool
+    ensures { result ≡ specs.fp16_gt_ieee a b }
+{
+    fp16_to_f32_base(a) > fp16_to_f32_base(b)
+}
+
+#[inline(always)]
+pub fn fp16_le_base(a: u16, b: u16) -> bool
+    ensures { result ≡ specs.fp16_le_ieee a b }
+{
+    fp16_to_f32_base(a) <= fp16_to_f32_base(b)
+}
+
+#[inline(always)]
+pub fn fp16_ge_base(a: u16, b: u16) -> bool
+    ensures { result ≡ specs.fp16_ge_ieee a b }
+{
+    fp16_to_f32_base(a) >= fp16_to_f32_base(b)
+}
+
+/// Batch IEEE-754 binary16 `<` comparison via software `__extendXfYf2__` decode.
+#[inline(never)]
+pub fn fp16_cmp_lt_batch_base(a: &[u16], b: &[u16], out: &mut [u8])
+    requires { (length b.now ≡ length a.now) × (length out.old ≡ length a.now) }
+    ensures len { length out.new ≡ length a.now }
+    ensures elems {
+        (k : ℕ) → k < length a.now →
+            get_or out.new k 0 ≡ specs.bool_to_u8 (specs.fp16_lt_ieee (get_or a.now k 0) (get_or b.now k 0))
+    }
+{
+    let n = a.len();
+    let mut i: usize = 0;
+    'cmp_base: while i < n {
+        out[i] = if fp16_lt_base(a[i], b[i]) { 1u8 } else { 0u8 };
+        i += 1;
+    }
+}
+
+/// Scalar reference for computing signed ordered keys and NaN presence flag over a slice.
+#[inline(never)]
+pub fn fp16_ordered_keys_batch_base(src: &[u16], keys: &mut [i16]) -> u8
+    requires { length keys.old ≡ length src.now }
+    ensures len { length keys.new ≡ length src.now }
+    ensures has_nan { result ≡ specs.bool_to_u8 (specs.fp16_has_nan_upto src.now (length src.now)) }
+    ensures elems {
+        (k : ℕ) → k < length src.now →
+            get_or keys.new k (pos 0) ≡ specs.fp16_ordered_key (get_or src.now k 0)
+    }
+{
+    let n = src.len();
+    let mut i: usize = 0;
+    let mut any_nan = false;
+    'ord_base: while i < n {
+        let bits = src[i];
+        let mag = bits & 0x7FFFu16;
+        if mag > 0x7C00u16 {
+            any_nan = true;
+        }
+        let key: i16 = if (bits & 0x8000u16) != 0u16 {
+            -(mag as i16)
+        } else {
+            mag as i16
+        };
+        keys[i] = key;
+        i += 1;
+    }
+    if any_nan { 1u8 } else { 0u8 }
+}
+
+/// Scalar reference for computing unsigned 16-bit stable radix sort keys and NaN presence flag.
+#[inline(never)]
+pub fn fp16_radix_keys_batch_base(src: &[u16], keys: &mut [u16], is_ascend: u8) -> u8
+    requires { length keys.old ≡ length src.now }
+    ensures len { length keys.new ≡ length src.now }
+    ensures has_nan { result ≡ specs.bool_to_u8 (specs.fp16_has_nan_upto src.now (length src.now)) }
+    ensures elems {
+        (k : ℕ) → k < length src.now →
+            get_or keys.new k 0 ≡ specs.fp16_radix_key (get_or src.now k 0) (not (eqb is_ascend 0))
+    }
+{
+    let n = src.len();
+    let asc = is_ascend != 0u8;
+    let mut i: usize = 0;
+    let mut any_nan = false;
+    'rad_base: while i < n {
+        let bits = src[i];
+        let mag = bits & 0x7FFFu16;
+        if mag > 0x7C00u16 {
+            any_nan = true;
+        }
+        let u: u16 = if (bits & 0x8000u16) != 0u16 {
+            0x8000u16 - mag
+        } else {
+            0x8000u16 + mag
+        };
+        keys[i] = if asc { u } else { 0xFFFFu16 - u };
+        i += 1;
+    }
+    if any_nan { 1u8 } else { 0u8 }
+}
+
+#[test]
+fn test_binary16_comparisons() {
+    assert_eq!(fp16_eq_base(0x0000u16, 0x8000u16), true);
+    assert_eq!(fp16_lt_base(0x8000u16, 0x0000u16), false);
+    assert_eq!(fp16_ne_base(0x7E00u16, 0x7E00u16), true);
+    assert_eq!(fp16_le_base(0xFC00u16, 0x7C00u16), true);
+    assert_eq!(fp16_ge_base(0x7C00u16, 0x7C01u16), false);
+    assert_eq!(fp16_lt_base(0x8001u16, 0x0001u16), true);
+    assert_eq!(fp16_gt_base(0x0400u16, 0x03FFu16), true);
+}

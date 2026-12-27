@@ -1,0 +1,541 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Proof of exact IEEE-754 binary16 order isomorphism:
+--   For all `a, b < 65536`:
+--     fp16_lt_int a b  ≡ lt (of_bits binary32 (fp16_to_f32_bits a)) (of_bits binary32 (fp16_to_f32_bits b))
+--     fp16_eq_int a b  ≡ eq (of_bits binary32 (fp16_to_f32_bits a)) (of_bits binary32 (fp16_to_f32_bits b))
+--     fp16_le_int a b  ≡ le (of_bits binary32 (fp16_to_f32_bits a)) (of_bits binary32 (fp16_to_f32_bits b))
+--     fp16_ne_int a b  ≡ ne (of_bits binary32 (fp16_to_f32_bits a)) (of_bits binary32 (fp16_to_f32_bits b))
+--   And for all non-NaN `a, b < 65536`:
+--     unsigned 16-bit radix sort key `fp16_radix_key` preserves strict order (asc & desc) and equality (including -0.0 == +0.0).
+
+from Prim.Native.Nat use log2, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.tvm_base.specs use
+    fp16_abs, fp16_eq_ieee, fp16_eq_int, fp16_gt_ieee, fp16_is_nan, fp16_le_ieee, fp16_le_int,
+    fp16_lt_ieee, fp16_lt_int, fp16_ne_ieee, fp16_ne_int, fp16_ordered_key, fp16_radix_key,
+    fp16_sign, fp16_to_f32, fp16_to_f32_bits
+from RattleIeee.Bits use nan_bits, of_bits, of_fields
+from RattleIeee.Compare use below, eq, le, level, lt, ne
+from RattleIeee.Float use Float, binary32, down, fin, inf, is_nan, nan, up
+from RattleIeee.Round use odd
+from RattleIntegers.Integer use eqb_ℤ, leb_ℤ, ltb_ℤ, neg_ℤ, pos, ℤ
+from RattleIntegers.Proofs.Integer use integers
+from RattleSep.Proofs.Ieee.Bits use nan_bits_is
+from RattleSep.Proofs.Ieee.Exact use HasValue, odd_sign
+from RattleSep.Proofs.Ieee.Fits use down_pos
+from RattleSep.Proofs.Ieee.Numbers use pow-add
+from native.Bits use log2_self-le, lt-log2_self, two-pow-le-two-pow, two-pow-pos
+from native.Bool use eqb, leb, ltb
+from native.Nat use eq_of_mul-eq-mul_right, mul-lt-mul_of_pos_right, mul-pos, pow-suc
+from std.Bool use Bool, beq, cond, false, not, true, ◌&&◌, ◌||◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- Exact magnitude * 2^24 for every finite binary16 absolute value `a < 31744`.
+-- Subnormals (a < 1024): a * 2^-24 -> scaled24 a = a.
+-- Normals (1024 <= a < 31744): (1024 + a%1024) * 2^(a/1024 - 25) -> scaled24 a = (1024 + a%1024) * 2^(a/1024 - 1).
+abbrev pub scaled24 : ℕ → ℕ
+scaled24 a = cond (ltb a 1024) a ((1024 + a % 1024) * 2 ^ (a / 1024 - 1))
+
+-- Rescaling a `HasValue` witness by a positive common factor `k`.
+has_value_rescale :
+    (x : Float) (s : Bool) (a c num den k : ℕ)
+    → 0 < k
+    → a ≡ num * k
+    → c ≡ den * k
+    → HasValue x s a c
+    → HasValue x s num den
+has_value_rescale (nan _ _ _) _ _ _ _ _ _ _ _ _ never = absurd never
+has_value_rescale (inf _) _ _ _ _ _ _ _ _ _ never = absurd never
+has_value_rescale (fin _ m e) _ a c num den k kpos ha hc (hs, hv) =
+    (hs,
+      eq_of_mul-eq-mul_right k kpos (m * up e * den) (num * down e)
+        (grind only (hv, ha, hc)))
+
+-- Strict monotonicity of `scaled24` on [0, 31744).
+lt_of_mul_lt_right : (a b c : ℕ) → 0 < c → a * c < b * c → a < b
+lt_of_mul_lt_right a b c hc hlt =
+    let cs : (a < b) ⊎ (b ≤ a) = omega in
+    elim cs [
+      | inl ok ↦ ok
+      | inr ge ↦
+          let hge : b * c ≤ a * c = grind only (ge, hc) in
+          absurd (omega only (hlt, hge))
+    ]
+
+pub scaled24_strict_mono : (a b : ℕ) → a < b → b < 31744 → scaled24 a < scaled24 b
+scaled24_strict_mono a b hab hb =
+    let ca : (a < 1024) ⊎ (1024 ≤ a) = omega in
+    elim ca [
+      | inl a_sub ↦
+          let cb : (b < 1024) ⊎ (1024 ≤ b) = omega in
+          elim cb [
+            | inl b_sub ↦ grind_qf only (a_sub, b_sub, hab)
+            | inr b_norm ↦
+                let hp = two-pow-pos (b / 1024 - 1) in
+                let h1 : 1024 * 1 ≤ (1024 + b % 1024) * 2 ^ (b / 1024 - 1) =
+                    grind only (hp, b_norm) in
+                grind_qf only (a_sub, b_norm, h1)
+          ]
+      | inr a_norm ↦
+          let b_norm : 1024 ≤ b = omega in
+          let ea = a / 1024 in
+          let eb = b / 1024 in
+          let ce : (ea ≡ eb) ⊎ (ea < eb) = omega in
+          elim ce [
+            | inl same_e ↦
+                let hm : 1024 + a % 1024 < 1024 + b % 1024 = omega only (hab, same_e) in
+                let hp = two-pow-pos (ea - 1) in
+                let hlt = mul-lt-mul_of_pos_right hm hp in
+                grind_qf only (a_norm, b_norm, same_e, hlt)
+            | inr lt_e ↦
+                let hp = two-pow-pos (ea - 1) in
+                let h1 : (1024 + a % 1024) * 2 ^ (ea - 1) < 2048 * 2 ^ (ea - 1) =
+                    mul-lt-mul_of_pos_right (omega only) hp in
+                let hpow_step : 2 ^ ea ≡ 2 ^ (ea - 1) * 2 =
+                    ap (λ n. 2 ^ n) (omega only a_norm) ∙ pow-suc 2 (ea - 1) in
+                let hpow_le : 2 ^ ea ≤ 2 ^ (eb - 1) =
+                    two-pow-le-two-pow ea (eb - 1) (omega only (a_norm, lt_e)) in
+                let h2 : 2048 * 2 ^ (ea - 1) ≤ (1024 + b % 1024) * 2 ^ (eb - 1) =
+                    grind only (hpow_step, hpow_le) in
+                grind_qf only (a_norm, b_norm, h1, h2)
+          ]
+    ]
+
+pub scaled24_zero_iff : (a : ℕ) → a < 31744 → eqb (scaled24 a) 0 ≡ eqb a 0
+scaled24_zero_iff a ha =
+    let c : (a ≡ 0) ⊎ (0 < a) = omega in
+    elim c [
+      | inl z ↦ grind_qf only z
+      | inr pos_a ↦
+          let hlt = scaled24_strict_mono 0 a pos_a ha in
+          grind_qf only (pos_a, hlt)
+    ]
+
+pub scaled24_lt_iff : (a b : ℕ) → a < 31744 → b < 31744 → ltb (scaled24 a) (scaled24 b) ≡ ltb a b
+scaled24_lt_iff a b ha hb =
+    let c : (a < b) ⊎ (a ≡ b) ⊎ (b < a) = omega in
+    elim c [
+      | inl hlt ↦ grind_qf only (hlt, scaled24_strict_mono a b hlt hb)
+      | inr (inl heq) ↦ grind_qf only heq
+      | inr (inr hgt) ↦ grind_qf only (hgt, scaled24_strict_mono b a hgt ha)
+    ]
+
+pub scaled24_eq_iff : (a b : ℕ) → a < 31744 → b < 31744 → eqb (scaled24 a) (scaled24 b) ≡ eqb a b
+scaled24_eq_iff a b ha hb =
+    let c : (a < b) ⊎ (a ≡ b) ⊎ (b < a) = omega in
+    elim c [
+      | inl hlt ↦ grind_qf only (hlt, scaled24_strict_mono a b hlt hb)
+      | inr (inl heq) ↦ grind_qf only heq
+      | inr (inr hgt) ↦ grind_qf only (hgt, scaled24_strict_mono b a hgt ha)
+    ]
+
+-- Helper: log2 a <= 9 for 0 < a < 1024.
+log2_subnormal_bound : (a : ℕ) → 0 < a → a < 1024 → log2 a ≤ 9
+log2_subnormal_bound a hpos hlt =
+    let hle : 2 ^ log2 a ≤ a = log2_self-le a hpos in
+    let c : (log2 a ≤ 9) ⊎ (10 ≤ log2 a) = omega in
+    elim c [
+      | inl ok ↦ ok
+      | inr big ↦
+          let h2 : 2 ^ 10 ≤ 2 ^ log2 a = two-pow-le-two-pow 10 (log2 a) big in
+          absurd (omega only (hle, hlt, h2))
+    ]
+
+-- Helper: exact shifted-subnormal bounds `2^23 <= a * 2^(23 - log2 a) < 2^24`.
+subnormal_shift_bounds :
+    (a : ℕ) → 0 < a → a < 1024
+    → (8388608 ≤ a * 2 ^ (13 + (10 - log2 a))) × (a * 2 ^ (13 + (10 - log2 a)) < 16777216)
+subnormal_shift_bounds a hpos hlt =
+    let lg = log2 a in
+    let hlg : lg ≤ 9 = log2_subnormal_bound a hpos hlt in
+    let k = 13 + (10 - lg) in
+    let hlo : 2 ^ lg ≤ a = log2_self-le a hpos in
+    let hhi : a < 2 ^ suc lg = lt-log2_self a in
+    let hp : 0 < 2 ^ k = two-pow-pos k in
+    let hsum1 : lg + k ≡ 23 = omega only hlg in
+    let hsum2 : suc lg + k ≡ 24 = omega only hlg in
+    let hp1 : 2 ^ lg * 2 ^ k ≡ 8388608 = sym (pow-add 2 lg k) ∙ ap (λ n. 2 ^ n) hsum1 in
+    let hp2 : 2 ^ suc lg * 2 ^ k ≡ 16777216 = sym (pow-add 2 (suc lg) k) ∙ ap (λ n. 2 ^ n) hsum2 in
+    let hlt_mul = mul-lt-mul_of_pos_right hhi hp in
+    (grind only (hlo, hp, hp1), omega only (hlt_mul, hp2))
+
+-- Every finite binary16 pattern `b < 65536` (`fp16_abs b < 31744`) decodes via `fp16_to_f32`
+-- to a finite binary32 float with sign `fp16_sign b` and exact rational magnitude `scaled24 (fp16_abs b) / 2^24`.
+pub fp16_to_f32_finite_val :
+    (b : ℕ) → b < 65536 → fp16_abs b < 31744
+    → HasValue (fp16_to_f32 b) (fp16_sign b) (scaled24 (fp16_abs b)) 16777216
+fp16_to_f32_finite_val b hb hfin =
+    let a = fp16_abs b in
+    let s = fp16_sign b in
+    let c1 : (a ≡ 0) ⊎ ((0 < a) × (a < 1024)) ⊎ ((1024 ≤ a) × (a < 31744)) = omega in
+    elim c1 [
+      | inl az ↦
+          let w_eq : fp16_to_f32_bits b ≡ cond s 2147483648 0 = grind_qf only (az, hb) in
+          let f_eq : fp16_to_f32 b ≡ fin s 0 (pos 0) =
+              ap (of_bits binary32) w_eq ∙ grind_qf only in
+          let sc_eq : scaled24 a ≡ 0 = grind_qf only az in
+          rw (f_eq, sc_eq) (refl, omega only)
+      | inr (inl (apos, asub)) ↦
+          let lg = log2 a in
+          let hlg : lg ≤ 9 = log2_subnormal_bound a apos asub in
+          let scale = 10 - lg in
+          let exp = 113 - scale in
+          let sh = a * 2 ^ (13 + scale) in
+          let (hlo, hhi) = subnormal_shift_bounds a apos asub in
+          let mant = sh - 8388608 in
+          let w_eq : fp16_to_f32_bits b ≡ cond s 2147483648 0 + (exp * 8388608 + mant) =
+              grind_qf only (apos, asub) in
+          let f_eq : fp16_to_f32 b ≡ odd 24 s sh (exp - 1) 149 =
+              ap (of_bits binary32) w_eq
+              ∙ let w = cond s 2147483648 0 + (exp * 8388608 + mant) in
+                let hs : leb 2147483648 w ≡ s = grind_qf only (hlg, hlo, hhi) in
+                let hexp : w % 2147483648 / 8388608 ≡ suc (exp - 1) = grind only (hlg, hlo, hhi) in
+                let hnot_inf : eqb (suc (exp - 1)) 255 ≡ false = grind_qf only hlg in
+                let hmant : 8388608 + w % 8388608 ≡ sh = grind only (hlg, hlo, hhi) in
+                rw (hs, hexp, hnot_inf, hmant) refl in
+          let hv0 : HasValue (odd 24 s sh (exp - 1) 149) s (sh * 2 ^ (exp - 1)) (2 ^ 149) =
+              odd_sign 24 s sh (exp - 1) 149 in
+          let hpow_exp : (13 + scale) + (exp - 1) ≡ 125 = omega only hlg in
+          let hnum : sh * 2 ^ (exp - 1) ≡ a * 2 ^ 125 =
+              omega only (ap (a *◌) (sym (pow-add 2 (13 + scale) (exp - 1)) ∙ ap (λ n. 2 ^ n) hpow_exp)) in
+          let hden : 2 ^ 149 ≡ 16777216 * 2 ^ 125 =
+              pow-add 2 24 125 in
+          let hv1 = has_value_rescale _ s _ _ a 16777216 (2 ^ 125) (two-pow-pos 125) hnum hden hv0 in
+          let sc_eq : scaled24 a ≡ a = grind_qf only asub in
+          rw (f_eq, sc_eq) hv1
+      | inr (inr (anorm, afin)) ↦
+          let e = a / 1024 in
+          let m = a % 1024 in
+          let exp = e + 112 in
+          let mant = m * 8192 in
+          let w_eq : fp16_to_f32_bits b ≡ cond s 2147483648 0 + (exp * 8388608 + mant) =
+              grind_qf only (anorm, afin) in
+          let f_eq : fp16_to_f32 b ≡ odd 24 s ((1024 + m) * 8192) (e + 111) 149 =
+              ap (of_bits binary32) w_eq
+              ∙ let w = cond s 2147483648 0 + (exp * 8388608 + mant) in
+                let hs : leb 2147483648 w ≡ s = grind_qf only (anorm, afin) in
+                let hexp : w % 2147483648 / 8388608 ≡ suc (e + 111) = grind only (anorm, afin) in
+                let hnot_inf : eqb (suc (e + 111)) 255 ≡ false = grind_qf only (anorm, afin) in
+                let hmant : 8388608 + w % 8388608 ≡ (1024 + m) * 8192 = grind only (anorm, afin) in
+                rw (hs, hexp, hnot_inf, hmant) refl in
+          let hv0 : HasValue (odd 24 s ((1024 + m) * 8192) (e + 111) 149) s ((1024 + m) * 8192 * 2 ^ (e + 111)) (2 ^ 149) =
+              odd_sign 24 s ((1024 + m) * 8192) (e + 111) 149 in
+          let hpow1 : 2 ^ 13 * 2 ^ (e + 111) ≡ 2 ^ (e - 1) * 2 ^ 125 =
+              sym (pow-add 2 13 (e + 111))
+              ∙ ap (λ n. 2 ^ n) (omega only anorm)
+              ∙ pow-add 2 (e - 1) 125 in
+          let hnum : (1024 + m) * 8192 * 2 ^ (e + 111) ≡ (1024 + m) * 2 ^ (e - 1) * 2 ^ 125 =
+              omega only (ap ((1024 + m) *◌) hpow1) in
+          let hden : 2 ^ 149 ≡ 16777216 * 2 ^ 125 =
+              pow-add 2 24 125 in
+          let hv1 = has_value_rescale _ s _ _ ((1024 + m) * 2 ^ (e - 1)) 16777216 (2 ^ 125)
+              (two-pow-pos 125) hnum hden hv0 in
+          let sc_eq : scaled24 a ≡ (1024 + m) * 2 ^ (e - 1) = grind_qf only anorm in
+          rw (f_eq, sc_eq) hv1
+    ]
+
+-- Infinities: `fp16_abs b == 0x7C00` -> `inf (fp16_sign b)`.
+pub fp16_to_f32_inf : (b : ℕ) → b < 65536 → fp16_abs b ≡ 31744 → fp16_to_f32 b ≡ inf (fp16_sign b)
+fp16_to_f32_inf b hb hinf =
+    let s = fp16_sign b in
+    let w_eq : fp16_to_f32_bits b ≡ cond s 2147483648 0 + 2139095040 = grind_qf only hinf in
+    ap (of_bits binary32) w_eq ∙ grind_qf only
+
+-- NaNs: `fp16_abs b > 0x7C00` -> `is_nan (fp16_to_f32 b) == true`.
+pub fp16_to_f32_nan : (b : ℕ) → b < 65536 → 31744 < fp16_abs b → is_nan (fp16_to_f32 b) ≡ true
+fp16_to_f32_nan b hb hnan =
+    let s = fp16_sign b in
+    let m = fp16_abs b % 1024 in
+    let hm_pos : 0 < m = omega only (hb, hnan) in
+    let w_eq : fp16_to_f32_bits b ≡ cond s 2147483648 0 + (2139095040 + m * 8192) =
+        grind_qf only hnan in
+    ap is_nan (ap (of_bits binary32) w_eq)
+    ∙ sym (nan_bits_is binary32 (cond s 2147483648 0 + (2139095040 + m * 8192)))
+    ∙ grind_qf only (hm_pos, hb, hnan)
+
+-- Comparison of two floats with common-denominator `HasValue` witnesses.
+lt_of_has_value :
+    (x y : Float) (sx sy : Bool) (nx ny c : ℕ)
+    → 0 < c
+    → HasValue x sx nx c
+    → HasValue y sy ny c
+    → lt x y ≡ below sx nx sy ny
+lt_of_has_value (nan _ _ _) _ _ _ _ _ _ _ hv _ = absurd hv
+lt_of_has_value (inf _) _ _ _ _ _ _ _ hv _ = absurd hv
+lt_of_has_value (fin _ _ _) (nan _ _ _) _ _ _ _ _ _ _ hv = absurd hv
+lt_of_has_value (fin _ _ _) (inf _) _ _ _ _ _ _ _ hv = absurd hv
+lt_of_has_value (fin _ m e) (fin _ n d) sx sy nx ny c hc (hsx, hvx) (hsy, hvy) =
+    let hde : 0 < down e = down_pos e in
+    let hdd : 0 < down d = down_pos d in
+    let hfac : 0 < down e * down d = mul-pos hde hdd in
+    let lhs = m * up e * down d in
+    let rhs = n * up d * down e in
+    let hL : lhs * c ≡ nx * (down e * down d) = grind only hvx in
+    let hR : rhs * c ≡ ny * (down e * down d) = grind only hvy in
+    let hlt1 : ltb lhs rhs ≡ ltb nx ny =
+        let c3 : (nx < ny) ⊎ (nx ≡ ny) ⊎ (ny < nx) = omega in
+        elim c3 [
+          | inl lt_xy ↦
+              let hmul = mul-lt-mul_of_pos_right lt_xy hfac in
+              let hlt_m = lt_of_mul_lt_right lhs rhs c hc (omega only (hL, hR, hmul)) in
+              grind_qf only (lt_xy, hlt_m)
+          | inr (inl eq_xy) ↦
+              let heq = eq_of_mul-eq-mul_right c hc lhs rhs (hL ∙ ap (λ z. z * (down e * down d)) eq_xy ∙ sym hR) in
+              grind_qf only (eq_xy, heq)
+          | inr (inr gt_xy) ↦
+              let hmul = mul-lt-mul_of_pos_right gt_xy hfac in
+              let hgt_m = lt_of_mul_lt_right rhs lhs c hc (omega only (hL, hR, hmul)) in
+              grind_qf only (gt_xy, hgt_m)
+        ] in
+    let hlt2 : ltb rhs lhs ≡ ltb ny nx =
+        let c3 : (nx < ny) ⊎ (nx ≡ ny) ⊎ (ny < nx) = omega in
+        elim c3 [
+          | inl lt_xy ↦
+              let hmul = mul-lt-mul_of_pos_right lt_xy hfac in
+              let hlt_m = lt_of_mul_lt_right lhs rhs c hc (omega only (hL, hR, hmul)) in
+              grind_qf only (lt_xy, hlt_m)
+          | inr (inl eq_xy) ↦
+              let heq = eq_of_mul-eq-mul_right c hc lhs rhs (hL ∙ ap (λ z. z * (down e * down d)) eq_xy ∙ sym hR) in
+              grind_qf only (eq_xy, heq)
+          | inr (inr gt_xy) ↦
+              let hmul = mul-lt-mul_of_pos_right gt_xy hfac in
+              let hgt_m = lt_of_mul_lt_right rhs lhs c hc (omega only (hL, hR, hmul)) in
+              grind_qf only (gt_xy, hgt_m)
+        ] in
+    let hpos : ltb 0 (lhs + rhs) ≡ ltb 0 (nx + ny) =
+        let cz : (nx + ny ≡ 0) ⊎ (0 < nx + ny) = omega in
+        elim cz [
+          | inl z ↦
+              let hz : (lhs + rhs) * c ≡ 0 * c = grind only (hL, hR, z) in
+              let hz0 = eq_of_mul-eq-mul_right c hc (lhs + rhs) 0 hz in
+              grind_qf only (z, hz0)
+          | inr p ↦
+              let hp = mul-pos p hfac in
+              let hnz = lt_of_mul_lt_right 0 (lhs + rhs) c hc (grind only (hL, hR, hp)) in
+              grind_qf only (p, hnz)
+        ] in
+    rw (hsx, hsy) (grind_qf only (hlt1, hlt2, hpos))
+
+eq_of_has_value :
+    (x y : Float) (sx sy : Bool) (nx ny c : ℕ)
+    → 0 < c
+    → HasValue x sx nx c
+    → HasValue y sy ny c
+    → eq x y ≡ level sx nx sy ny
+eq_of_has_value (nan _ _ _) _ _ _ _ _ _ _ hv _ = absurd hv
+eq_of_has_value (inf _) _ _ _ _ _ _ _ hv _ = absurd hv
+eq_of_has_value (fin _ _ _) (nan _ _ _) _ _ _ _ _ _ _ hv = absurd hv
+eq_of_has_value (fin _ _ _) (inf _) _ _ _ _ _ _ _ hv = absurd hv
+eq_of_has_value (fin _ m e) (fin _ n d) sx sy nx ny c hc (hsx, hvx) (hsy, hvy) =
+    let hde : 0 < down e = down_pos e in
+    let hdd : 0 < down d = down_pos d in
+    let hfac : 0 < down e * down d = mul-pos hde hdd in
+    let lhs = m * up e * down d in
+    let rhs = n * up d * down e in
+    let hL : lhs * c ≡ nx * (down e * down d) = grind only hvx in
+    let hR : rhs * c ≡ ny * (down e * down d) = grind only hvy in
+    let heq : eqb lhs rhs ≡ eqb nx ny =
+        let c3 : (nx < ny) ⊎ (nx ≡ ny) ⊎ (ny < nx) = omega in
+        elim c3 [
+          | inl lt_xy ↦
+              let hmul = mul-lt-mul_of_pos_right lt_xy hfac in
+              let hlt_m = lt_of_mul_lt_right lhs rhs c hc (omega only (hL, hR, hmul)) in
+              grind_qf only (lt_xy, hlt_m)
+          | inr (inl eq_xy) ↦
+              let h1 = eq_of_mul-eq-mul_right c hc lhs rhs (hL ∙ ap (λ z. z * (down e * down d)) eq_xy ∙ sym hR) in
+              grind_qf only (eq_xy, h1)
+          | inr (inr gt_xy) ↦
+              let hmul = mul-lt-mul_of_pos_right gt_xy hfac in
+              let hgt_m = lt_of_mul_lt_right rhs lhs c hc (omega only (hL, hR, hmul)) in
+              grind_qf only (gt_xy, hgt_m)
+        ] in
+    let hz : eqb lhs 0 ≡ eqb nx 0 =
+        let cz : (nx ≡ 0) ⊎ (0 < nx) = omega in
+        elim cz [
+          | inl z ↦
+              let hz0 = eq_of_mul-eq-mul_right c hc lhs 0 (grind only (z, hL)) in
+              grind_qf only (z, hz0)
+          | inr p ↦
+              let hp = mul-pos p hfac in
+              let hnz = lt_of_mul_lt_right 0 lhs c hc (grind only (hL, hp)) in
+              grind_qf only (p, hnz)
+        ] in
+    rw (hsx, hsy) (grind_qf only (heq, hz))
+
+-- Helper: any NaN makes `lt` and `eq` false.
+lt_nan_l : (x y : Float) → is_nan x ≡ true → lt x y ≡ false
+lt_nan_l (nan _ _ _) _ _ = refl
+lt_nan_l (inf _) _ h = absurd (grind_qf only h)
+lt_nan_l (fin _ _ _) _ h = absurd (grind_qf only h)
+
+lt_nan_r : (x y : Float) → is_nan y ≡ true → lt x y ≡ false
+lt_nan_r (nan _ _ _) _ _ = refl
+lt_nan_r (inf _) (nan _ _ _) _ = refl
+lt_nan_r (fin _ _ _) (nan _ _ _) _ = refl
+lt_nan_r (inf _) (inf _) h = absurd (grind_qf only h)
+lt_nan_r (inf _) (fin _ _ _) h = absurd (grind_qf only h)
+lt_nan_r (fin _ _ _) (inf _) h = absurd (grind_qf only h)
+lt_nan_r (fin _ _ _) (fin _ _ _) h = absurd (grind_qf only h)
+
+eq_nan_l : (x y : Float) → is_nan x ≡ true → eq x y ≡ false
+eq_nan_l (nan _ _ _) _ _ = refl
+eq_nan_l (inf _) _ h = absurd (grind_qf only h)
+eq_nan_l (fin _ _ _) _ h = absurd (grind_qf only h)
+
+eq_nan_r : (x y : Float) → is_nan y ≡ true → eq x y ≡ false
+eq_nan_r (nan _ _ _) _ _ = refl
+eq_nan_r (inf _) (nan _ _ _) _ = refl
+eq_nan_r (fin _ _ _) (nan _ _ _) _ = refl
+eq_nan_r (inf _) (inf _) h = absurd (grind_qf only h)
+eq_nan_r (inf _) (fin _ _ _) h = absurd (grind_qf only h)
+eq_nan_r (fin _ _ _) (inf _) h = absurd (grind_qf only h)
+eq_nan_r (fin _ _ _) (fin _ _ _) h = absurd (grind_qf only h)
+
+lt_inf_fin : (x : Float) (sx sy : Bool) (ny c : ℕ) → HasValue x sy ny c → lt (inf sx) x ≡ sx
+lt_inf_fin (nan _ _ _) _ _ _ _ hv = absurd hv
+lt_inf_fin (inf _) _ _ _ _ hv = absurd hv
+lt_inf_fin (fin _ _ _) _ _ _ _ _ = refl
+
+lt_fin_inf : (x : Float) (sx sy : Bool) (nx c : ℕ) → HasValue x sx nx c → lt x (inf sy) ≡ not sy
+lt_fin_inf (nan _ _ _) _ _ _ _ hv = absurd hv
+lt_fin_inf (inf _) _ _ _ _ hv = absurd hv
+lt_fin_inf (fin _ _ _) _ _ _ _ _ = refl
+
+eq_inf_fin : (x : Float) (sx sy : Bool) (ny c : ℕ) → HasValue x sy ny c → eq (inf sx) x ≡ false
+eq_inf_fin (nan _ _ _) _ _ _ _ hv = absurd hv
+eq_inf_fin (inf _) _ _ _ _ hv = absurd hv
+eq_inf_fin (fin _ _ _) _ _ _ _ _ = refl
+
+eq_fin_inf : (x : Float) (sx sy : Bool) (nx c : ℕ) → HasValue x sx nx c → eq x (inf sy) ≡ false
+eq_fin_inf (nan _ _ _) _ _ _ _ hv = absurd hv
+eq_fin_inf (inf _) _ _ _ _ hv = absurd hv
+eq_fin_inf (fin _ _ _) _ _ _ _ _ = refl
+
+-- ============================================================================
+-- Main Theorems: Exact IEEE-754 binary16 `<`, `==`, `<=`, `!=`, and radix-key
+-- equivalence for ALL 16-bit patterns `a, b < 65536` (0 axioms).
+-- ============================================================================
+
+pub fp16_lt_int_equiv : (a b : ℕ) → a < 65536 → b < 65536 → fp16_lt_int a b ≡ fp16_lt_ieee a b
+fp16_lt_int_equiv a b ha hb =
+    let ca : (fp16_abs a < 31744) ⊎ (fp16_abs a ≡ 31744) ⊎ (31744 < fp16_abs a) = omega in
+    let cb : (fp16_abs b < 31744) ⊎ (fp16_abs b ≡ 31744) ⊎ (31744 < fp16_abs b) = omega in
+    elim ca [
+      | inr (inr anan) ↦
+          let h1 = lt_nan_l (fp16_to_f32 a) (fp16_to_f32 b) (fp16_to_f32_nan a ha anan) in
+          grind_qf only (anan, h1)
+      | inl afin ↦
+          elim cb [
+            | inr (inr bnan) ↦
+                let h1 = lt_nan_r (fp16_to_f32 a) (fp16_to_f32 b) (fp16_to_f32_nan b hb bnan) in
+                grind_qf only (bnan, h1)
+            | inr (inl binf) ↦
+                let hva = fp16_to_f32_finite_val a ha afin in
+                let hfb = fp16_to_f32_inf b hb binf in
+                let hlt = ap (lt (fp16_to_f32 a)) hfb ∙ lt_fin_inf _ _ _ _ _ hva in
+                grind only (afin, binf, hlt, integers)
+            | inl bfin ↦
+                let hva = fp16_to_f32_finite_val a ha afin in
+                let hvb = fp16_to_f32_finite_val b hb bfin in
+                let hlt = lt_of_has_value _ _ _ _ _ _ 16777216 omega hva hvb in
+                let hs1 = scaled24_lt_iff (fp16_abs a) (fp16_abs b) afin bfin in
+                let hs2 = scaled24_lt_iff (fp16_abs b) (fp16_abs a) bfin afin in
+                let hza = scaled24_zero_iff (fp16_abs a) afin in
+                let hzb = scaled24_zero_iff (fp16_abs b) bfin in
+                grind only (afin, bfin, hlt, hs1, hs2, hza, hzb, integers)
+          ]
+      | inr (inl ainf) ↦
+          elim cb [
+            | inr (inr bnan) ↦
+                let h1 = lt_nan_r (fp16_to_f32 a) (fp16_to_f32 b) (fp16_to_f32_nan b hb bnan) in
+                grind_qf only (bnan, h1)
+            | inr (inl binf) ↦
+                let hfa = fp16_to_f32_inf a ha ainf in
+                let hfb = fp16_to_f32_inf b hb binf in
+                let hlt : fp16_lt_ieee a b ≡ (fp16_sign a && not (fp16_sign b)) =
+                    rw (hfa, hfb) refl in
+                grind only (ainf, binf, hlt, integers)
+            | inl bfin ↦
+                let hfa = fp16_to_f32_inf a ha ainf in
+                let hvb = fp16_to_f32_finite_val b hb bfin in
+                let hlt = ap (λ x. lt x (fp16_to_f32 b)) hfa ∙ lt_inf_fin _ _ _ _ _ hvb in
+                grind only (ainf, bfin, hlt, integers)
+          ]
+    ]
+
+pub fp16_eq_int_equiv : (a b : ℕ) → a < 65536 → b < 65536 → fp16_eq_int a b ≡ fp16_eq_ieee a b
+fp16_eq_int_equiv a b ha hb =
+    let ca : (fp16_abs a < 31744) ⊎ (fp16_abs a ≡ 31744) ⊎ (31744 < fp16_abs a) = omega in
+    let cb : (fp16_abs b < 31744) ⊎ (fp16_abs b ≡ 31744) ⊎ (31744 < fp16_abs b) = omega in
+    elim ca [
+      | inr (inr anan) ↦
+          let h1 = eq_nan_l (fp16_to_f32 a) (fp16_to_f32 b) (fp16_to_f32_nan a ha anan) in
+          grind_qf only (anan, h1)
+      | inl afin ↦
+          elim cb [
+            | inr (inr bnan) ↦
+                let h1 = eq_nan_r (fp16_to_f32 a) (fp16_to_f32 b) (fp16_to_f32_nan b hb bnan) in
+                grind_qf only (bnan, h1)
+            | inr (inl binf) ↦
+                let hva = fp16_to_f32_finite_val a ha afin in
+                let hfb = fp16_to_f32_inf b hb binf in
+                let heq = ap (eq (fp16_to_f32 a)) hfb ∙ eq_fin_inf _ _ _ _ _ hva in
+                grind only (afin, binf, heq, integers)
+            | inl bfin ↦
+                let hva = fp16_to_f32_finite_val a ha afin in
+                let hvb = fp16_to_f32_finite_val b hb bfin in
+                let heq = eq_of_has_value _ _ _ _ _ _ 16777216 omega hva hvb in
+                let hse = scaled24_eq_iff (fp16_abs a) (fp16_abs b) afin bfin in
+                let hza = scaled24_zero_iff (fp16_abs a) afin in
+                grind only (afin, bfin, heq, hse, hza, integers)
+          ]
+      | inr (inl ainf) ↦
+          elim cb [
+            | inr (inr bnan) ↦
+                let h1 = eq_nan_r (fp16_to_f32 a) (fp16_to_f32 b) (fp16_to_f32_nan b hb bnan) in
+                grind_qf only (bnan, h1)
+            | inr (inl binf) ↦
+                let hfa = fp16_to_f32_inf a ha ainf in
+                let hfb = fp16_to_f32_inf b hb binf in
+                let heq : fp16_eq_ieee a b ≡ beq (fp16_sign a) (fp16_sign b) =
+                    rw (hfa, hfb) refl in
+                grind only (ainf, binf, heq, integers)
+            | inl bfin ↦
+                let hfa = fp16_to_f32_inf a ha ainf in
+                let hvb = fp16_to_f32_finite_val b hb bfin in
+                let heq = ap (λ x. eq x (fp16_to_f32 b)) hfa ∙ eq_inf_fin _ _ _ _ _ hvb in
+                grind only (ainf, bfin, heq, integers)
+          ]
+    ]
+
+pub fp16_le_int_equiv : (a b : ℕ) → a < 65536 → b < 65536 → fp16_le_int a b ≡ fp16_le_ieee a b
+fp16_le_int_equiv a b ha hb =
+    let hlt = fp16_lt_int_equiv a b ha hb in
+    let heq = fp16_eq_int_equiv a b ha hb in
+    grind only (hlt, heq, integers)
+
+pub fp16_ne_int_equiv : (a b : ℕ) → a < 65536 → b < 65536 → fp16_ne_int a b ≡ fp16_ne_ieee a b
+fp16_ne_int_equiv a b ha hb = ap not (fp16_eq_int_equiv a b ha hb)
+
+-- Radix key order isomorphism for all non-NaN binary16 values (both ascending and descending).
+pub fp16_radix_asc_lt :
+    (a b : ℕ) → a < 65536 → b < 65536 → fp16_is_nan a ≡ false → fp16_is_nan b ≡ false
+    → ltb (fp16_radix_key a true) (fp16_radix_key b true) ≡ fp16_lt_ieee a b
+fp16_radix_asc_lt a b ha hb hna hnb =
+    let h1 = fp16_lt_int_equiv a b ha hb in
+    grind only (h1, ha, hb, hna, hnb, integers)
+
+pub fp16_radix_desc_lt :
+    (a b : ℕ) → a < 65536 → b < 65536 → fp16_is_nan a ≡ false → fp16_is_nan b ≡ false
+    → ltb (fp16_radix_key a false) (fp16_radix_key b false) ≡ fp16_gt_ieee a b
+fp16_radix_desc_lt a b ha hb hna hnb =
+    let h1 = fp16_lt_int_equiv b a hb ha in
+    grind only (h1, ha, hb, hna, hnb, integers)
+
+pub fp16_radix_eq :
+    (a b : ℕ) (is_ascend : Bool)
+    → a < 65536 → b < 65536 → fp16_is_nan a ≡ false → fp16_is_nan b ≡ false
+    → eqb (fp16_radix_key a is_ascend) (fp16_radix_key b is_ascend) ≡ fp16_eq_ieee a b
+fp16_radix_eq a b is_ascend ha hb hna hnb =
+    let h1 = fp16_eq_int_equiv a b ha hb in
+    grind only (h1, ha, hb, hna, hnb, integers)

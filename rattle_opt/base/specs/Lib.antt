@@ -1,0 +1,102 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Specifications for TVM CPU float16 (`src/runtime/extra/contrib/sort/sort.cc`)
+-- IEEE-754 binary16 -> binary32 decode, relational operators, and ordered/radix integer keys.
+
+from Prim.Native.Nat use log2, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleIeee.Bits use of_bits
+from RattleIeee.Compare use eq, le, lt, ne
+from RattleIeee.Float use Float, binary32
+from RattleIntegers.Integer use eqb_ℤ, leb_ℤ, ltb_ℤ, neg_ℤ, pos, ℤ
+from native.Bool use eqb, leb, ltb
+from native.List use get_or
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List
+
+-- Absolute value (sign bit cleared) of a 16-bit binary16 pattern.
+abbrev pub fp16_abs : ℕ → ℕ
+fp16_abs b = b % 32768
+
+-- Sign bit of a 16-bit binary16 pattern (`true` iff negative).
+abbrev pub fp16_sign : ℕ → Bool
+fp16_sign b = leb 32768 b
+
+-- IEEE-754 binary16 NaN predicate: exponent == 31 and mantissa != 0, i.e. (b & 0x7FFF) > 0x7C00.
+abbrev pub fp16_is_nan : ℕ → Bool
+fp16_is_nan b = ltb 31744 (fp16_abs b)
+
+-- Exact mirror of TVM's `builtin_fp16.h::__extendXfYf2__<uint16_t, uint16_t, 10, float, uint32_t, 23>`.
+-- Maps any 16-bit binary16 pattern `b < 65536` to its IEEE-754 binary32 bit pattern (`< 2^32`).
+abbrev pub fp16_to_f32_bits : ℕ → ℕ
+fp16_to_f32_bits b =
+    let a = fp16_abs b in
+    let sign32 = cond (fp16_sign b) 2147483648 0 in
+    cond (leb 1024 a && ltb a 31744)
+      (sign32 + (a * 8192 + 939524096))
+      (cond (leb 31744 a)
+        (sign32 + (2139095040 + a % 1024 * 8192))
+        (cond (ltb 0 a)
+          (let scale = 10 - log2 a in
+           let exp = 113 - scale in
+           let mant = a * 2 ^ (13 + scale) - 8388608 in
+           sign32 + (exp * 8388608 + mant))
+          sign32))
+
+-- Decoded IEEE-754 binary32 value corresponding to `float16::to_float()`.
+abbrev pub fp16_to_f32 : ℕ → Float
+fp16_to_f32 b = of_bits binary32 (fp16_to_f32_bits b)
+
+-- Reference IEEE-754 comparisons matching `tvm::contrib::float16::operator{==,!=,<,>,<=,>=}`.
+abbrev pub fp16_eq_ieee : ℕ → ℕ → Bool
+fp16_eq_ieee a b = eq (fp16_to_f32 a) (fp16_to_f32 b)
+
+abbrev pub fp16_ne_ieee : ℕ → ℕ → Bool
+fp16_ne_ieee a b = ne (fp16_to_f32 a) (fp16_to_f32 b)
+
+abbrev pub fp16_lt_ieee : ℕ → ℕ → Bool
+fp16_lt_ieee a b = lt (fp16_to_f32 a) (fp16_to_f32 b)
+
+abbrev pub fp16_gt_ieee : ℕ → ℕ → Bool
+fp16_gt_ieee a b = lt (fp16_to_f32 b) (fp16_to_f32 a)
+
+abbrev pub fp16_le_ieee : ℕ → ℕ → Bool
+fp16_le_ieee a b = le (fp16_to_f32 a) (fp16_to_f32 b)
+
+abbrev pub fp16_ge_ieee : ℕ → ℕ → Bool
+fp16_ge_ieee a b = le (fp16_to_f32 b) (fp16_to_f32 a)
+
+-- Branchless order-preserving signed 16-bit integer key for non-NaN binary16 values.
+-- Maps [-Inf .. -0.0] -> [-31744 .. 0] and [+0.0 .. +Inf] -> [0 .. +31744], collapsing -0.0 and +0.0 to 0.
+abbrev pub fp16_ordered_key : ℕ → ℤ
+fp16_ordered_key b = cond (fp16_sign b) (neg_ℤ (pos (fp16_abs b))) (pos (fp16_abs b))
+
+-- Order-preserving unsigned 16-bit key for 2-pass LSD stable radix sort.
+-- For ascending: maps [-Inf .. +Inf] -> [0x0400 .. 0xFC00] with both ±0.0 -> 0x8000.
+-- For descending: bitwise complement (65535 - u), mapping [+Inf .. -Inf] -> [0x03FF .. 0xFBFF].
+abbrev pub fp16_radix_key : ℕ → Bool → ℕ
+fp16_radix_key b is_ascend =
+    let u = cond (fp16_sign b) (32768 - fp16_abs b) (32768 + fp16_abs b) in
+    cond is_ascend u (65535 - u)
+
+-- Integer-only IEEE-754 comparison specs with NaN guards.
+abbrev pub fp16_lt_int : ℕ → ℕ → Bool
+fp16_lt_int a b =
+    not (fp16_is_nan a) && not (fp16_is_nan b) && ltb_ℤ (fp16_ordered_key a) (fp16_ordered_key b)
+
+abbrev pub fp16_eq_int : ℕ → ℕ → Bool
+fp16_eq_int a b =
+    not (fp16_is_nan a) && not (fp16_is_nan b) && eqb_ℤ (fp16_ordered_key a) (fp16_ordered_key b)
+
+abbrev pub fp16_le_int : ℕ → ℕ → Bool
+fp16_le_int a b =
+    not (fp16_is_nan a) && not (fp16_is_nan b) && leb_ℤ (fp16_ordered_key a) (fp16_ordered_key b)
+
+abbrev pub fp16_ne_int : ℕ → ℕ → Bool
+fp16_ne_int a b = not (fp16_eq_int a b)
+
+-- Prefix NaN-presence scan over a slice of binary16 bit patterns.
+abbrev pub fp16_has_nan_upto : List ℕ → ℕ → Bool
+fp16_has_nan_upto _ zero = false
+fp16_has_nan_upto xs (suc n) = fp16_has_nan_upto xs n || fp16_is_nan (get_or xs n 0)
+
+abbrev pub bool_to_u8 : Bool → ℕ
+bool_to_u8 b = cond b 1 0

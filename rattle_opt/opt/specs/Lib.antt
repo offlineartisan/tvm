@@ -1,0 +1,9 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Re-exports TVM float16 specs from `tvm_base` so `tvm_opt` proves direct equivalence
+-- against the exact IEEE-754 binary16 -> binary32 contracts in `tvm_base`.
+
+pub from Rattle.tvm_base.specs use
+    bool_to_u8, fp16_abs, fp16_eq_ieee, fp16_eq_int, fp16_ge_ieee, fp16_gt_ieee,
+    fp16_has_nan_upto, fp16_is_nan, fp16_le_ieee, fp16_le_int, fp16_lt_ieee, fp16_lt_int,
+    fp16_ne_ieee, fp16_ne_int, fp16_ordered_key, fp16_radix_key, fp16_sign, fp16_to_f32,
+    fp16_to_f32_bits

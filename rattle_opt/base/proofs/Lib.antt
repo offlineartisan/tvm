@@ -1,0 +1,260 @@
+-- SPDX-License-Identifier: Apache-2.0
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use bit_and, bit_or, bit_xor, log2, suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Auto use auto, with_elements, with_lists, with_powers
+from Rattle.tvm_base.crate.needs use
+    fp16_ordered_keys_batch_base-ord_base-preserved-goal,
+    fp16_radix_keys_batch_base-rad_base-preserved-goal,
+    fp16_to_f32_bits_base-overflow_sub-scale-goal,
+    fp16_to_f32_bits_base-returns-goal
+from Rattle.tvm_base.specs use
+    fp16_abs, fp16_has_nan_upto, fp16_is_nan, fp16_ordered_key, fp16_radix_key, fp16_sign,
+    fp16_to_f32_bits
+from RattleIntegers.Integer use neg_ℤ, pos, ℤ
+from RattleIntegers.Proofs.Integer use integers
+from RattleSep.Proofs.Ieee.Numbers use pow-add
+from native.Bits use
+    bit_and-two-pow, bit_and-two-pow-sub-one, bit_laws, bit_or_comm, bit_xor-add-bit_and,
+    log2_self-le, lt-log2_self, mul-two-pow-bit_or, test_bit, two-pow-le-two-pow, two-pow-pos
+from native.Bool use eqb, leb, ltb
+from native.List use elements, get_elem?-eq-get_or, get_or, length, length-set, lengths, set
+from native.Nat use mul-lt-mul_of_pos_right
+from std.Bool use Bool, cond, false, not, true
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, sym, ◌∙◌, ◌≡◌
+
+pub ruleset default_tactic =
+    (auto, with_elements, with_lists, with_powers, elements, lengths, length-set, bit_laws, integers)
+
+-- ============================================================================
+-- Helper lemmas for `fp16_to_f32_bits_base` and batch loops (0 axioms)
+-- ============================================================================
+
+log2_lt10 : (a : ℕ) → 0 < a → a < 1024 → log2 a ≤ 9
+log2_lt10 a hpos hlt =
+    let hle : 2 ^ log2 a ≤ a = log2_self-le a hpos in
+    let c : (log2 a ≤ 9) ⊎ (10 ≤ log2 a) = omega in
+    elim c [
+      | inl ok ↦ ok
+      | inr big ↦
+          let h2 : 2 ^ 10 ≤ 2 ^ log2 a = two-pow-le-two-pow 10 (log2 a) big in
+          absurd (omega only (hle, hlt, h2))
+    ]
+
+subnormal_shift_range :
+    (a : ℕ) → 0 < a → a < 1024
+    → (8388608 ≤ a * 2 ^ (13 + (10 - log2 a))) × (a * 2 ^ (13 + (10 - log2 a)) < 16777216)
+subnormal_shift_range a hpos hlt =
+    let lg = log2 a in
+    let hlg : lg ≤ 9 = log2_lt10 a hpos hlt in
+    let k = 13 + (10 - lg) in
+    let hlo : 2 ^ lg ≤ a = log2_self-le a hpos in
+    let hhi : a < 2 ^ suc lg = lt-log2_self a in
+    let hp : 0 < 2 ^ k = two-pow-pos k in
+    let hsum1 : lg + k ≡ 23 = omega only hlg in
+    let hsum2 : suc lg + k ≡ 24 = omega only hlg in
+    let hp1 : 2 ^ lg * 2 ^ k ≡ 8388608 = sym (pow-add 2 lg k) ∙ ap (λ n. 2 ^ n) hsum1 in
+    let hp2 : 2 ^ suc lg * 2 ^ k ≡ 16777216 = sym (pow-add 2 (suc lg) k) ∙ ap (λ n. 2 ^ n) hsum2 in
+    let hlt_mul = mul-lt-mul_of_pos_right hhi hp in
+    (grind only (hlo, hp, hp1), omega only (hlt_mul, hp2))
+
+bit_and_7fff : (b : ℕ) → bit_and b 32767 ≡ b % 32768
+bit_and_7fff b = bit_and-two-pow-sub-one 15 b
+
+bit_and_8000 : (b : ℕ) → b < 65536 → bit_and b 32768 ≡ cond (leb 32768 b) 32768 0
+unfolding test_bit
+bit_and_8000 b hb =
+    let h = bit_and-two-pow 15 b in
+    grind_qf only (h, hb)
+
+bit_or_sign32 : (abs_res b : ℕ) → b < 65536 → abs_res < 2147483648
+    → bit_or abs_res ((bit_and b 32768 * 65536) % 4294967296)
+      ≡ cond (leb 32768 b) 2147483648 0 + abs_res
+bit_or_sign32 abs_res b hb habs =
+    let hs = bit_and_8000 b hb in
+    let c : (b < 32768) ⊎ (32768 ≤ b) = omega in
+    elim c [
+      | inl pos_b ↦
+          let hs0 : (bit_and b 32768 * 65536) % 4294967296 ≡ 0 = grind_qf only (hs, pos_b) in
+          rw hs0 (grind only (bit_laws, pos_b))
+      | inr neg_b ↦
+          let hs1 : (bit_and b 32768 * 65536) % 4294967296 ≡ 1 * 2 ^ 31 = grind_qf only (hs, neg_b) in
+          let hor = bit_or_comm abs_res (1 * 2 ^ 31) ∙ mul-two-pow-bit_or 31 1 abs_res habs in
+          rw hs1 (grind_qf only (hor, neg_b))
+    ]
+
+xor_clear_bit23 : (x : ℕ) → 8388608 ≤ x → x < 16777216 → bit_xor x 8388608 ≡ x - 8388608
+unfolding test_bit
+xor_clear_bit23 x hlo hhi =
+    let ha : bit_and x 8388608 ≡ 8388608 =
+        bit_and-two-pow 23 x ∙ grind_qf only (hlo, hhi) in
+    let hx = bit_xor-add-bit_and x 8388608 in
+    omega only (ha, hx, hlo)
+
+or_exp_mant : (exp mant : ℕ) → mant < 8388608 → bit_or mant (exp * 8388608) ≡ exp * 8388608 + mant
+or_exp_mant exp mant hlt =
+    bit_or_comm mant (exp * 8388608) ∙ mul-two-pow-bit_or 23 exp mant hlt
+
+-- ============================================================================
+-- Discharging the 4 goals of `tvm_base`
+-- ============================================================================
+
+pub fp16_to_f32_bits_base-overflow_sub-scale {𝓁} : fp16_to_f32_bits_base-overflow_sub-scale-goal {𝓁}
+fp16_to_f32_bits_base-overflow_sub-scale known =
+    let a = known.a_abs.result in
+    let ha_lt : a < 1024 =
+        elim known.not-then-a_abs-ge1024.branch [
+          | inl w ↦ w.if-a_abs-ge1024.is
+          | inr w ↦ absurd (omega only (w.if-a_abs-lt31744.is, known.if-a_abs-ge31744.is))
+        ] in
+    let hlg : log2 a ≤ 9 = log2_lt10 a known.if-a_abs-gt0.is ha_lt in
+    let hlz = known.leading_zeros.ensures.value.above_one known.if-a_abs-gt0.is in
+    omega only (hlg, hlz)
+
+pub fp16_to_f32_bits_base-returns {𝓁} : fp16_to_f32_bits_base-returns-goal {𝓁}
+fp16_to_f32_bits_base-returns known =
+    let b = known.args.bits in
+    let hb = known.ranges.bits in
+    let ha_eq : known.a_abs.result ≡ fp16_abs b =
+        known.a_abs.is ∙ bit_and_7fff b in
+    elim known.after-if-a_abs-ge1024.branch [
+      | inl w ↦
+          let hlo : 1024 ≤ fp16_abs b = omega only (ha_eq, w.if-a_abs-ge1024.is) in
+          let hhi : fp16_abs b < 31744 = omega only (ha_eq, w.if-a_abs-lt31744.is) in
+          let habs : w.abs_res.result ≡ fp16_abs b * 8192 + 939524096 =
+              omega only (w.abs_res.is, ha_eq, hlo, hhi) in
+          let hlt31 : w.abs_res.result < 2147483648 = omega only (habs, hhi) in
+          let hor = bit_or_sign32 w.abs_res.result b hb hlt31 in
+          grind_qf only (w.value-is, known.sign32.is, hor, habs, hlo, hhi)
+      | inr w1 ↦
+          elim w1.if-a_abs-ge31744.branch [
+            | inl w2 ↦
+                let hge : 31744 ≤ fp16_abs b = omega only (ha_eq, w2.if-a_abs-ge31744.is) in
+                let ha_lt : fp16_abs b < 32768 = omega only hb in
+                let hm : bit_and known.a_abs.result 1023 ≡ fp16_abs b % 1024 =
+                    ap (λ x. bit_and x 1023) ha_eq ∙ bit_and-two-pow-sub-one 10 (fp16_abs b) in
+                let hm_lt : fp16_abs b % 1024 * 8192 < 8388608 = omega only in
+                let hor1 = mul-two-pow-bit_or 23 255 (fp16_abs b % 1024 * 8192) hm_lt in
+                let habs : w2.abs_res.result ≡ 2139095040 + fp16_abs b % 1024 * 8192 =
+                    grind_qf only (w2.abs_res.is, hm, hor1) in
+                let hlt31 : w2.abs_res.result < 2147483648 = omega only (habs, ha_lt) in
+                let hor2 = bit_or_sign32 w2.abs_res.result b hb hlt31 in
+                grind_qf only (w1.value-is, w2.value-is, known.sign32.is, hor2, habs, hge)
+            | inr w2 ↦
+                let ha_lt1024 : fp16_abs b < 1024 =
+                    elim w1.not-then-a_abs-ge1024.branch [
+                      | inl w0 ↦ omega only (ha_eq, w0.if-a_abs-ge1024.is)
+                      | inr w0 ↦ absurd (omega only (w0.if-a_abs-lt31744.is, w2.if-a_abs-ge31744.is))
+                    ] in
+                elim w2.if-a_abs-gt0.branch [
+                  | inl w3 ↦
+                      let hpos : 0 < fp16_abs b = omega only (ha_eq, w3.if-a_abs-gt0.is) in
+                      let hlg : log2 (fp16_abs b) ≤ 9 = log2_lt10 (fp16_abs b) hpos ha_lt1024 in
+                      let hlz = w3.leading_zeros.ensures.value.above_one w3.if-a_abs-gt0.is in
+                      let hscale : w3.scale.result ≡ 10 - log2 (fp16_abs b) =
+                          omega only (w3.scale.is, hlz, ap log2 ha_eq, hlg) in
+                      let (hsh_lo, hsh_hi) = subnormal_shift_range (fp16_abs b) hpos ha_lt1024 in
+                      let hsh : w3.shifted.result ≡ fp16_abs b * 2 ^ (13 + (10 - log2 (fp16_abs b))) =
+                          grind_qf only (w3.shifted.is, ha_eq, hscale, hsh_hi) in
+                      let hmant : w3.mant.result ≡ fp16_abs b * 2 ^ (13 + (10 - log2 (fp16_abs b))) - 8388608 =
+                          rw (w3.mant.is, hsh) (xor_clear_bit23 _ hsh_lo hsh_hi) in
+                      let hmant_lt : w3.mant.result < 8388608 = omega only (hmant, hsh_lo, hsh_hi) in
+                      let hexp : w3.exp.result ≡ 113 - (10 - log2 (fp16_abs b)) =
+                          omega only (w3.exp.is, hscale) in
+                      let hexp_lt : w3.exp.result * 8388608 < 4294967296 = omega only (hexp, hlg) in
+                      let hor1 = or_exp_mant w3.exp.result w3.mant.result hmant_lt in
+                      let habs : w3.abs_res.result ≡ (113 - (10 - log2 (fp16_abs b))) * 8388608 + (fp16_abs b * 2 ^ (13 + (10 - log2 (fp16_abs b))) - 8388608) =
+                          grind_qf only (w3.abs_res.is, hor1, hexp, hexp_lt, hmant) in
+                      let hlt31 : w3.abs_res.result < 2147483648 = omega only (habs, hlg, hsh_lo, hsh_hi) in
+                      let hor2 = bit_or_sign32 w3.abs_res.result b hb hlt31 in
+                      grind_qf only (w1.value-is, w2.value-is, w3.value-is, known.sign32.is, hor2, habs, hpos, ha_lt1024)
+                  | inr w3 ↦
+                      let hz : fp16_abs b ≡ 0 = omega only (ha_eq, w3.if-a_abs-gt0.is) in
+                      let hs = bit_and_8000 b hb in
+                      grind_qf only (w1.value-is, w2.value-is, w3.value-is, known.sign32.is, hs, hz, hb)
+                ]
+          ]
+    ]
+
+pub fp16_ordered_keys_batch_base-ord_base-preserved {𝓁} : fp16_ordered_keys_batch_base-ord_base-preserved-goal {𝓁}
+fp16_ordered_keys_batch_base-ord_base-preserved known =
+    let i = known.ord_base.i in
+    let b = known.element-src.value in
+    let hb = known.ranges-bits.bits in
+    let hlen_s : length known.args.src.now ≡ known.len-n.result = sym known.len-n.ensures.value in
+    let hi_lt : i < length known.args.src.now = omega only (known.ord_base-test.is, hlen_s) in
+    let hb_at : get_or known.args.src.now i 0 ≡ b =
+        grind_qf only (known.element-src.is, get_elem?-eq-get_or known.args.src.now 0 hi_lt) in
+    let hmag : known.mag.result ≡ fp16_abs b = known.mag.is ∙ bit_and_7fff b in
+    let hsign = bit_and_8000 b hb in
+    let hnan_step : known.if-mag-gt31744.any_nan ≡ fp16_has_nan_upto known.args.src.now (suc i) =
+        elim known.if-mag-gt31744.branch [
+          | inl w ↦ grind_qf only (w.any_nan-is, w.if-mag-gt31744.is, hmag, hb_at, known.ord_base.invariant.2)
+          | inr w ↦ grind_qf only (w.any_nan-is, w.if-mag-gt31744.is, hmag, hb_at, known.ord_base.invariant.2)
+        ] in
+    let hnext : suc i ≡ known.i.result = omega only known.i.is in
+    let hnan : known.if-mag-gt31744.any_nan ≡ fp16_has_nan_upto known.args.src.now known.i.result =
+        hnan_step ∙ ap (fp16_has_nan_upto known.args.src.now) hnext in
+    let hkey : known.if-bits-ne0.key ≡ fp16_ordered_key b =
+        elim known.if-bits-ne0.branch [
+          | inl w ↦ grind only (w.key-is, w.key.is, w.if-bits-ne0.is, hmag, hsign, hb, integers)
+          | inr w ↦ grind only (w.key-is, w.key.is, w.if-bits-ne0.is, hmag, hsign, hb, integers)
+        ] in
+    ( omega only (known.i.is, known.ord_base-test.is, hlen_s)
+    , omega only (length-set known.ord_base.keys i known.if-bits-ne0.key, known.ord_base.invariant.1)
+    , hnan
+    , λ k hk.
+        let c : (k < i) ⊎ (k ≡ i) = omega only (hk, known.i.is) in
+        elim c [
+          | inl k_lt ↦
+              let prev = known.ord_base.invariant.3 k k_lt in
+              grind only (elements, prev, k_lt)
+          | inr k_eq ↦
+              grind only (elements, k_eq, hi_lt, known.ord_base.invariant.1, hkey, hb_at)
+        ]
+    )
+
+pub fp16_radix_keys_batch_base-rad_base-preserved {𝓁} : fp16_radix_keys_batch_base-rad_base-preserved-goal {𝓁}
+fp16_radix_keys_batch_base-rad_base-preserved known =
+    let i = known.rad_base.i in
+    let b = known.element-src.value in
+    let hb = known.ranges-bits.bits in
+    let hlen_s : length known.args.src.now ≡ known.len-n.result = sym known.len-n.ensures.value in
+    let hi_lt : i < length known.args.src.now = omega only (known.rad_base-test.is, hlen_s) in
+    let hb_at : get_or known.args.src.now i 0 ≡ b =
+        grind_qf only (known.element-src.is, get_elem?-eq-get_or known.args.src.now 0 hi_lt) in
+    let hmag : known.mag.result ≡ fp16_abs b = known.mag.is ∙ bit_and_7fff b in
+    let hsign = bit_and_8000 b hb in
+    let hnan_step : known.if-mag-gt31744.any_nan ≡ fp16_has_nan_upto known.args.src.now (suc i) =
+        elim known.if-mag-gt31744.branch [
+          | inl w ↦ grind_qf only (w.any_nan-is, w.if-mag-gt31744.is, hmag, hb_at, known.rad_base.invariant.2)
+          | inr w ↦ grind_qf only (w.any_nan-is, w.if-mag-gt31744.is, hmag, hb_at, known.rad_base.invariant.2)
+        ] in
+    let hnext : suc i ≡ known.i.result = omega only known.i.is in
+    let hnan : known.if-mag-gt31744.any_nan ≡ fp16_has_nan_upto known.args.src.now known.i.result =
+        hnan_step ∙ ap (fp16_has_nan_upto known.args.src.now) hnext in
+    let hu : known.if-bits-ne0.u ≡ cond (fp16_sign b) (32768 - fp16_abs b) (32768 + fp16_abs b) =
+        elim known.if-bits-ne0.branch [
+          | inl w ↦ grind_qf only (w.u-is, w.u.is, w.if-bits-ne0.is, hmag, hsign, hb)
+          | inr w ↦ grind_qf only (w.u-is, w.u.is, w.if-bits-ne0.is, hmag, hsign, hb)
+        ] in
+    let hval : known.if-asc.value ≡ fp16_radix_key b (not (eqb known.args.is_ascend 0)) =
+        elim known.if-asc.branch [
+          | inl w ↦ grind_qf only (w.value-is, w.if-asc.is, known.asc.is, hu)
+          | inr w ↦ grind_qf only (w.value-is, w.if-asc.is, known.asc.is, hu)
+        ] in
+    ( omega only (known.i.is, known.rad_base-test.is, hlen_s)
+    , omega only (length-set known.rad_base.keys i known.if-asc.value, known.rad_base.invariant.1)
+    , hnan
+    , λ k hk.
+        let c : (k < i) ⊎ (k ≡ i) = omega only (hk, known.i.is) in
+        elim c [
+          | inl k_lt ↦
+              let prev = known.rad_base.invariant.3 k k_lt in
+              grind only (elements, prev, k_lt)
+          | inr k_eq ↦
+              grind only (elements, k_eq, hi_lt, known.rad_base.invariant.1, hval, hb_at)
+        ]
+    )
